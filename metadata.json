@@ -1,0 +1,6 @@
+{
+  "name": "Sistem Absensi & Lembur Multi-Lokasi",
+  "description": "Sistem Absensi GPS Geofencing, Shift Roster Otomatis, Pengajuan SPL Berjenjang, Kalkulasi Lembur PP 36/2021, dan Monitoring Payroll Terintegrasi.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
