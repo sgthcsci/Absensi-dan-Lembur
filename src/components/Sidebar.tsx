@@ -16,6 +16,7 @@ import {
   ShieldAlert,
   ChevronRight,
   FileClock,
+  Info,
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -26,6 +27,7 @@ interface SidebarProps {
   onLogout: () => void;
   isMobileOpen: boolean;
   setIsMobileOpen: (open: boolean) => void;
+  onOpenAbout?: () => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -35,6 +37,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   pendingApprovalCount,
   isMobileOpen,
   setIsMobileOpen,
+  onOpenAbout,
 }) => {
   const isApprover = currentUser.roles.some((r) =>
     ['KOORDINATOR', 'KABID', 'KAUP', 'KABID_DUKBIS', 'KACAB', 'HC', 'IT'].includes(r)
@@ -158,9 +161,24 @@ export const Sidebar: React.FC<SidebarProps> = ({
           })}
       </div>
 
-      {/* 3. Footer Sederhana & Bersih */}
-      <div className="p-4 border-t border-slate-200 dark:border-slate-800 text-[11px] text-slate-400">
-        <span>Kepatuhan PP 36/2021</span>
+      {/* 3. Footer Sederhana & Tentang Aplikasi */}
+      <div className="p-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
+        {onOpenAbout && (
+          <button
+            type="button"
+            onClick={() => {
+              setIsMobileOpen(false);
+              onOpenAbout();
+            }}
+            className="w-full px-3 py-2 rounded-xl text-xs font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-sky-700 dark:hover:text-sky-300 flex items-center gap-2.5 transition-colors cursor-pointer"
+          >
+            <Info className="w-4 h-4 text-slate-400" />
+            <span>Tentang Aplikasi</span>
+          </button>
+        )}
+        <div className="px-3 text-[11px] text-slate-400">
+          <span>Kepatuhan PP 36/2021</span>
+        </div>
       </div>
     </div>
   );

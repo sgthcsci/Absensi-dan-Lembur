@@ -22,6 +22,7 @@ import {
   KeyRound,
   RefreshCw,
   Check,
+  Info,
 } from 'lucide-react';
 
 interface TopBarProps {
@@ -32,6 +33,7 @@ interface TopBarProps {
   onOpenMobileMenu: () => void;
   onLogout: () => void;
   onOpenChangePassword?: () => void;
+  onOpenAbout?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -42,6 +44,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenMobileMenu,
   onLogout,
   onOpenChangePassword,
+  onOpenAbout,
 }) => {
   const lokasi = db.getLocationById(currentUser.lokasiId);
   const team = currentUser.teamId ? db.getTeamById(currentUser.teamId) : undefined;
@@ -305,8 +308,21 @@ export const TopBar: React.FC<TopBarProps> = ({
                   )}
                 </div>
 
-                {/* Change Password & Logout Buttons */}
+                {/* About, Change Password & Logout Buttons */}
                 <div className="p-2 space-y-1">
+                  {onOpenAbout && (
+                    <button
+                      onClick={() => {
+                        setIsProfileOpen(false);
+                        onOpenAbout();
+                      }}
+                      className="w-full px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-xl flex items-center gap-2 transition-colors"
+                    >
+                      <Info className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                      <span>Tentang Aplikasi</span>
+                    </button>
+                  )}
+
                   {onOpenChangePassword && (
                     <button
                       onClick={() => {

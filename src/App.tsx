@@ -20,6 +20,7 @@ import { ManajemenMonitoringView } from './components/ManajemenMonitoringView';
 import { AuditLogView } from './components/AuditLogView';
 import { QrCodeModal } from './components/QrCodeModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
+import { AboutAppModal } from './components/AboutAppModal';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<Employee | null>(null);
@@ -27,6 +28,7 @@ export default function App() {
   const [activeQrLocation, setActiveQrLocation] = useState<Location | null>(null);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState<boolean>(false);
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState<boolean>(false);
+  const [isAboutOpen, setIsAboutOpen] = useState<boolean>(false);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [, setDbVersion] = useState<number>(0);
   const [isInitializing, setIsInitializing] = useState<boolean>(true);
@@ -206,6 +208,7 @@ export default function App() {
         onLogout={handleLogout}
         isMobileOpen={isMobileMenuOpen}
         setIsMobileOpen={setIsMobileMenuOpen}
+        onOpenAbout={() => setIsAboutOpen(true)}
       />
 
       {/* 2. Main Content Viewport Area */}
@@ -219,6 +222,7 @@ export default function App() {
           onOpenMobileMenu={() => setIsMobileMenuOpen(true)}
           onLogout={handleLogout}
           onOpenChangePassword={() => setIsChangePasswordOpen(true)}
+          onOpenAbout={() => setIsAboutOpen(true)}
         />
 
         {/* Dynamic Workspace Container */}
@@ -253,11 +257,19 @@ export default function App() {
         <footer className="border-t border-slate-200 dark:border-slate-800/80 bg-white/70 dark:bg-slate-900/50 py-3 text-xs text-slate-500 mt-auto">
           <div className="px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-2 max-w-7xl mx-auto">
             <span className="font-semibold text-slate-700 dark:text-slate-300">
-              Portal Presensi & Manajemen Lembur
+              Portal Presensi &amp; Manajemen Lembur
             </span>
-            <span className="text-[11px] text-slate-400">
-              PP No. 36/2021 & Kepmenaker 102/2004
-            </span>
+            <div className="flex items-center gap-3 text-[11px] text-slate-400">
+              <span>PP No. 36/2021 &amp; Kepmenaker 102/2004</span>
+              <span className="text-slate-300 dark:text-slate-700">•</span>
+              <button
+                type="button"
+                onClick={() => setIsAboutOpen(true)}
+                className="text-sky-600 dark:text-sky-400 hover:underline font-medium cursor-pointer"
+              >
+                Tentang Aplikasi
+              </button>
+            </div>
           </div>
         </footer>
       </div>
@@ -290,6 +302,11 @@ export default function App() {
           }}
           onClose={() => setIsChangePasswordOpen(false)}
         />
+      )}
+
+      {/* Modal Tentang Aplikasi */}
+      {isAboutOpen && (
+        <AboutAppModal onClose={() => setIsAboutOpen(false)} />
       )}
     </div>
   );
