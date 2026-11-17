@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { Request, Response, NextFunction } from 'express';
-import { EmployeeModel } from './models';
+import { EmployeeModel } from './models.js';
 
 export const SESSION_TTL_SECONDS = 2 * 60 * 60; // Tepat 2 jam (7.200 detik)
 export const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;

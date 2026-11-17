@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'http';
-import { app } from '../server/app';
+import { app } from '../server/app.js';
 
 export default function handler(req: IncomingMessage & { url?: string }, res: ServerResponse) {
   const rawUrl = req.url || '/';

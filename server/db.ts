@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { OvertimeRateModel } from './models';
+import { OvertimeRateModel } from './models.js';
 
 const FALLBACK_URI = 'mongodb+srv://sgthcsci_db_user:D8842qv9pQc26LgU@cluster0.8r1jdet.mongodb.net/absensi_db?retryWrites=true&w=majority';
 

@@ -12,8 +12,8 @@ import {
   AttendanceModel,
   OvertimeRequestModel,
   AuditLogModel,
-} from './models';
-import { connectMongo, isConnectedToMongo, mongoHost } from './db';
+} from './models.js';
+import { connectMongo, isConnectedToMongo, mongoHost } from './db.js';
 import mongoose from 'mongoose';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
@@ -32,7 +32,7 @@ import {
   setSessionCookie,
   signSessionToken,
   verifySessionToken,
-} from './auth';
+} from './auth.js';
 
 export const apiRouter = Router();
 
