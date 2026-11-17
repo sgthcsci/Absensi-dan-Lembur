@@ -487,6 +487,11 @@ export const ApprovalLemburView: React.FC<ApprovalLemburViewProps> = ({ currentU
                                 ? ` · Total Biaya Lembur: Rp ${(spl.hasil.nominal ?? 0).toLocaleString('id-ID')}`
                                 : ''}
                             </span>
+                            {(spl.hasil.jenisHari === 'LIBUR_5_HARI' || spl.hasil.jenisHari === 'LIBUR_6_HARI') && (
+                              <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300 text-[10px] font-semibold">
+                                Tarif Libur / OFF (2x–4x)
+                              </span>
+                            )}
                           </>
                         )}
                       </div>
@@ -577,7 +582,12 @@ export const ApprovalLemburView: React.FC<ApprovalLemburViewProps> = ({ currentU
                             Total Biaya Lembur (SPL ini)
                           </div>
                           <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                            Jam lembur terhitung: {spl.hasil.jamDibayar ?? spl.totalJam} Jam (PP 36/2021)
+                            Jam lembur terhitung: {spl.hasil.jamDibayar ?? spl.totalJam} Jam ·{' '}
+                            {spl.hasil.jenisHari === 'LIBUR_6_HARI'
+                              ? 'Tarif Hari Libur 6 Hari Kerja (2x–4x PP 36/2021)'
+                              : spl.hasil.jenisHari === 'LIBUR_5_HARI'
+                              ? 'Tarif Hari Libur / OFF 5 Hari Kerja (2x–4x PP 36/2021)'
+                              : 'Tarif Hari Kerja Biasa (1,5x–2x PP 36/2021)'}
                           </div>
                         </div>
                         <div className="text-base font-mono font-extrabold text-emerald-700 dark:text-emerald-300">

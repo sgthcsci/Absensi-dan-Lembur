@@ -1,6 +1,5 @@
 import { Router, Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
-import mongoose from 'express';
 import {
   LocationModel,
   EmployeeModel,
@@ -8,13 +7,16 @@ import {
   ScheduleModel,
   TeamModel,
   RosterModel,
+  HolidayModel,
   OvertimeRateModel,
   AttendanceModel,
   OvertimeRequestModel,
   AuditLogModel,
 } from './models';
-import { isConnectedToMongo, mongoHost } from './db';
+import { connectMongo, isConnectedToMongo, mongoHost } from './db';
+import mongoose from 'mongoose';
 import ExcelJS from 'exceljs';
+import JSZip from 'jszip';
 import {
   SESSION_TTL_SECONDS,
   checkLoginRateLimit,
@@ -34,6 +36,18 @@ import {
 
 export const apiRouter = Router();
 
+apiRouter.use(async (_req: Request, res: Response, next) => {
+  try {
+    await connectMongo();
+    next();
+  } catch (err: any) {
+    res.status(503).json({
+      connected: false,
+      error: `Koneksi database sedang disiapkan, silakan coba kembali (${err?.message || 'timeout'}).`,
+    });
+  }
+});
+
 const isValidObjectId = (val: unknown): val is string =>
   typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
 
@@ -45,6 +59,42 @@ async function findEmployeeFlexible(idOrNpp: unknown) {
     if (byId) return byId;
   }
   return await EmployeeModel.findOne({ npp: trimmed });
+}
+
+function hitungJarakMeter(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371e3;
+  const phi1 = (lat1 * Math.PI) / 180;
+  const phi2 = (lat2 * Math.PI) / 180;
+  const deltaPhi = ((lat2 - lat1) * Math.PI) / 180;
+  const deltaLambda = ((lng2 - lng1) * Math.PI) / 180;
+
+  const a =
+    Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
+    Math.cos(phi1) * Math.cos(phi2) * Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
+
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(R * c * 10) / 10;
+}
+
+function validasiDynamicQrToken(tokenInput: string, lokasiId: string, secret?: string): boolean {
+  const effectiveSecret = secret && secret.trim() ? secret.trim() : 'absensi-secret';
+  const stepDurationMs = 5 * 60 * 1000;
+  const currentStep = Math.floor(Date.now() / stepDurationMs);
+  const trimmed = tokenInput.trim();
+
+  for (let step = currentStep - 1; step <= currentStep + 1; step++) {
+    const raw = `${lokasiId}:${effectiveSecret}:${step}`;
+    let hash = 0;
+    for (let i = 0; i < raw.length; i++) {
+      hash = (hash << 5) - hash + raw.charCodeAt(i);
+      hash |= 0;
+    }
+    const expectedToken = `QR-${lokasiId}-${Math.abs(hash).toString(36).toUpperCase()}-${step}`;
+    if (trimmed === expectedToken) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // 1. Health & Connection Status
@@ -383,11 +433,61 @@ function sanitizeAuditLogsForUser(logs: any[], roles: string[]): any[] {
   });
 }
 
+function resolveMasterActorRole(authUser?: { roles?: string[] }): string {
+  const roles = authUser?.roles || [];
+  if (roles.includes('HC')) return 'HC';
+  if (roles.includes('IT')) return 'IT';
+  return roles[0] || 'HC';
+}
+
+async function isApproverAuthorizedForSplServer(
+  authUser: { id: string; roles: string[] },
+  splOwner: any,
+  claimedRole: string
+): Promise<boolean> {
+  if (!authUser.roles.includes(claimedRole)) {
+    return false;
+  }
+  if (claimedRole === 'HC' || claimedRole === 'KABID_DUKBIS' || claimedRole === 'KACAB') {
+    return true;
+  }
+  if (!splOwner) return false;
+  const ownerId = splOwner._id ? splOwner._id.toString() : String(splOwner);
+
+  const allEmps = await EmployeeModel.find({}, '_id koordinatorId kabidId kabidDukbisId kacabId').lean();
+  const visited = new Set<string>([authUser.id]);
+  const subordinates = new Set<string>();
+  const queue: string[] = [authUser.id];
+
+  while (queue.length > 0) {
+    const supId = queue.shift()!;
+    for (const emp of allEmps as any[]) {
+      const empId = emp._id.toString();
+      if (empId === authUser.id) continue;
+      if (
+        emp.koordinatorId === supId ||
+        emp.kabidId === supId ||
+        emp.kabidDukbisId === supId ||
+        emp.kacabId === supId
+      ) {
+        subordinates.add(empId);
+        if (!visited.has(empId)) {
+          visited.add(empId);
+          queue.push(empId);
+        }
+      }
+    }
+  }
+
+  return subordinates.has(ownerId);
+}
+
 // 3. Bootstrap: Load Collections (Wajib Terautentikasi)
 apiRouter.get('/bootstrap', requireAuth, async (req: Request, res: Response) => {
   try {
     const userRoles = req.authUser!.roles || [];
     const isHc = userRoles.includes('HC');
+    const canManageQr = userRoles.some((r) => ['HC', 'IT'].includes(r));
     const canViewLogs = userRoles.some((r) =>
       ['HC', 'IT', 'KABID_DUKBIS', 'KACAB'].includes(r)
     );
@@ -396,14 +496,15 @@ apiRouter.get('/bootstrap', requireAuth, async (req: Request, res: Response) => 
     );
 
     const [
-      locations,
+      locationsRaw,
       employeesRaw,
       salaries,
       schedules,
       teams,
       rosters,
+      holidays,
       overtimeRates,
-      attendances,
+      attendancesRaw,
       overtimeRequestsRaw,
       auditLogsRaw,
     ] = await Promise.all([
@@ -413,11 +514,55 @@ apiRouter.get('/bootstrap', requireAuth, async (req: Request, res: Response) => 
       ScheduleModel.find().lean(),
       TeamModel.find().lean(),
       RosterModel.find().lean(),
+      HolidayModel.find().lean(),
       OvertimeRateModel.find().lean(),
       AttendanceModel.find().sort({ createdAt: -1 }).limit(500).lean(),
       OvertimeRequestModel.find().sort({ createdAt: -1 }).limit(300).lean(),
       canViewLogs ? AuditLogModel.find().sort({ waktu: -1 }).limit(200).lean() : Promise.resolve([]),
     ]);
+
+    // Batasi total base64 foto dalam payload /bootstrap <= 1.5 MB agar aman dari limit payload 4.5 MB Vercel Serverless.
+    // Prioritaskan hingga 10 presensi terbaru milik user login, lalu presensi terbaru keseluruhan sesuai sisa anggaran byte.
+    const BOOTSTRAP_PHOTO_BYTE_BUDGET = 1_500_000;
+    let usedPhotoBytes = 0;
+    const ownRecentAttIds = new Set(
+      (attendancesRaw as any[])
+        .filter((a) => String(a.employeeId) === req.authUser!.id)
+        .slice(0, 10)
+        .map((a) => a._id.toString())
+    );
+    for (const a of attendancesRaw as any[]) {
+      if (!ownRecentAttIds.has(a._id.toString())) continue;
+      const bytes = (a.fotoIn?.length || 0) + (a.fotoOut?.length || 0);
+      if (usedPhotoBytes + bytes <= BOOTSTRAP_PHOTO_BYTE_BUDGET) {
+        usedPhotoBytes += bytes;
+      } else {
+        ownRecentAttIds.delete(a._id.toString());
+      }
+    }
+    const attendances = (attendancesRaw as any[]).map((a) => {
+      const attId = a._id.toString();
+      const hasFotoIn = Boolean(a.fotoIn && String(a.fotoIn).length > 32);
+      const hasFotoOut = Boolean(a.fotoOut && String(a.fotoOut).length > 32);
+      const bytes = (a.fotoIn?.length || 0) + (a.fotoOut?.length || 0);
+
+      let includePhotos = ownRecentAttIds.has(attId);
+      if (!includePhotos && bytes > 0 && usedPhotoBytes + bytes <= BOOTSTRAP_PHOTO_BYTE_BUDGET) {
+        usedPhotoBytes += bytes;
+        includePhotos = true;
+      }
+
+      if (includePhotos || bytes === 0) {
+        return { ...a, hasFotoIn, hasFotoOut };
+      }
+      const { fotoIn: _fi, fotoOut: _fo, ...rest } = a;
+      return { ...rest, hasFotoIn, hasFotoOut };
+    });
+
+    // Strip qrSecret dari data lokasi untuk akun selain HC/IT agar pegawai tidak dapat membangkitkan token QR sendiri
+    const locations = canManageQr
+      ? locationsRaw
+      : locationsRaw.map(({ qrSecret: _qrSecret, ...rest }: any) => rest);
 
     // Strip passwordHash from employees
     const employees = employeesRaw.map((e: any) => {
@@ -452,6 +597,7 @@ apiRouter.get('/bootstrap', requireAuth, async (req: Request, res: Response) => 
       schedules,
       teams,
       rosters,
+      holidays,
       overtimeRates,
       attendances,
       overtimeRequests,
@@ -467,7 +613,7 @@ apiRouter.get('/bootstrap', requireAuth, async (req: Request, res: Response) => 
   }
 });
 
-// 4. Attendance: Clock In
+// 4. Attendance: Clock In (Validasi Geofence GPS atau Dynamic QR Kios Kantor di Server)
 apiRouter.post('/attendance/clock-in', requireAuth, async (req: Request, res: Response) => {
   try {
     const {
@@ -475,10 +621,10 @@ apiRouter.post('/attendance/clock-in', requireAuth, async (req: Request, res: Re
       tanggalShift,
       lat,
       lng,
-      jarak,
       akurasiGps,
       fotoIn,
       metode = 'GPS',
+      qrToken,
       status,
       catatan,
     } = req.body;
@@ -487,35 +633,100 @@ apiRouter.post('/attendance/clock-in', requireAuth, async (req: Request, res: Re
       return res.status(400).json({ error: 'Data employeeId dan tanggalShift wajib diisi.' });
     }
 
+    const employee = await findEmployeeFlexible(employeeId);
+    if (!employee || !employee.aktif) {
+      return res.status(403).json({ error: 'Pegawai tidak ditemukan atau berstatus non-aktif.' });
+    }
+
+    const canonicalEmpId = employee._id.toString();
+    if (req.authUser!.id !== canonicalEmpId) {
+      return res.status(403).json({ error: 'Anda hanya dapat melakukan presensi masuk untuk akun Anda sendiri.' });
+    }
+
     // WAJIB: Foto selfie kamera
     if (!fotoIn || typeof fotoIn !== 'string' || fotoIn.trim().length < 50) {
       return res.status(400).json({ error: 'Presensi Masuk WAJIB menyertakan foto selfie kamera wajah!' });
     }
 
-    // WAJIB: Koordinat GPS
-    if (lat === undefined || lng === undefined) {
-      return res.status(400).json({ error: 'Presensi Masuk WAJIB menyertakan koordinat lokasi GPS!' });
+    const normalizedMetode = String(metode || 'GPS').toUpperCase();
+    if (normalizedMetode !== 'GPS' && normalizedMetode !== 'QR') {
+      return res.status(400).json({ error: 'Metode presensi masuk hanya mendukung GPS atau QR kios kantor.' });
+    }
+
+    let lokasi: any = null;
+    if (isValidObjectId(employee.lokasiId)) {
+      lokasi = await LocationModel.findById(employee.lokasiId).lean();
+    }
+    if (!lokasi && employee.lokasiId) {
+      lokasi = await LocationModel.findOne({ nama: employee.lokasiId }).lean();
+    }
+    if (!lokasi || lokasi.aktif === false) {
+      return res.status(400).json({ error: 'Lokasi kerja pegawai belum dikonfigurasi atau sedang non-aktif.' });
+    }
+
+    const hasCoords =
+      lat !== undefined &&
+      lat !== null &&
+      lat !== '' &&
+      lng !== undefined &&
+      lng !== null &&
+      lng !== '' &&
+      Number.isFinite(Number(lat)) &&
+      Number.isFinite(Number(lng));
+    const parsedLat = hasCoords ? Number(lat) : undefined;
+    const parsedLng = hasCoords ? Number(lng) : undefined;
+
+    let serverJarak = 0;
+    if (normalizedMetode === 'GPS') {
+      if (parsedLat === undefined || parsedLng === undefined) {
+        return res.status(400).json({ error: 'Presensi Masuk dengan metode GPS WAJIB menyertakan koordinat lokasi GPS!' });
+      }
+      serverJarak = hitungJarakMeter(parsedLat, parsedLng, lokasi.lat, lokasi.lng);
+      if (serverJarak > lokasi.radiusMeter) {
+        return res.status(403).json({
+          error: `Presensi Masuk DITOLAK: Posisi GPS Anda berada di luar area ${lokasi.nama} (${Math.round(serverJarak)}m > ${lokasi.radiusMeter}m).`,
+        });
+      }
+    } else {
+      if (!qrToken || typeof qrToken !== 'string' || !qrToken.trim()) {
+        return res.status(400).json({ error: 'Presensi Masuk dengan metode QR WAJIB menyertakan token QR resmi dari layar kios kantor!' });
+      }
+      const canonicalLokasiId = lokasi._id.toString();
+      const isTokenValid = validasiDynamicQrToken(qrToken, canonicalLokasiId, lokasi.qrSecret);
+      if (!isTokenValid) {
+        return res.status(403).json({
+          error: 'Kode QR tidak valid, bukan untuk lokasi kerja Anda, atau sudah kadaluarsa! Silakan pindai ulang QR terbaru di layar kios kantor.',
+        });
+      }
+      if (parsedLat !== undefined && parsedLng !== undefined) {
+        serverJarak = hitungJarakMeter(parsedLat, parsedLng, lokasi.lat, lokasi.lng);
+      }
     }
 
     // Check existing attendance for this shift date
-    const existing = await AttendanceModel.findOne({ employeeId, tanggalShift });
+    const candidateEmpIds = Array.from(new Set([canonicalEmpId, String(employeeId).trim()]));
+    const existing = await AttendanceModel.findOne({
+      employeeId: { $in: candidateEmpIds },
+      tanggalShift,
+    });
     if (existing && existing.clockInAt) {
       return res.status(400).json({ error: 'Anda sudah melakukan absen masuk untuk shift ini.' });
     }
 
-    const ipAddress = req.ip || req.headers['x-forwarded-for'] as string || '127.0.0.1';
+    const ipAddress = req.ip || (req.headers['x-forwarded-for'] as string) || '127.0.0.1';
     const userAgent = req.headers['user-agent'] || 'Browser';
     const resolvedStatus = status === 'TERLAMBAT' ? 'TERLAMBAT' : 'HADIR';
 
     let record;
     if (existing) {
+      existing.employeeId = canonicalEmpId;
       existing.clockInAt = new Date();
       existing.fotoIn = fotoIn;
-      existing.latIn = lat;
-      existing.lngIn = lng;
-      existing.jarakIn = jarak;
+      existing.latIn = parsedLat;
+      existing.lngIn = parsedLng;
+      existing.jarakIn = serverJarak;
       existing.akurasiGps = akurasiGps;
-      existing.metode = metode;
+      existing.metode = normalizedMetode;
       existing.status = resolvedStatus;
       existing.catatan = catatan;
       existing.ipAddress = ipAddress;
@@ -523,15 +734,15 @@ apiRouter.post('/attendance/clock-in', requireAuth, async (req: Request, res: Re
       record = await existing.save();
     } else {
       record = await AttendanceModel.create({
-        employeeId,
+        employeeId: canonicalEmpId,
         tanggalShift,
         clockInAt: new Date(),
         fotoIn,
-        latIn: lat,
-        lngIn: lng,
-        jarakIn: jarak,
+        latIn: parsedLat,
+        lngIn: parsedLng,
+        jarakIn: serverJarak,
         akurasiGps,
-        metode,
+        metode: normalizedMetode,
         status: resolvedStatus,
         catatan,
         ipAddress,
@@ -557,13 +768,30 @@ apiRouter.post('/attendance/clock-out', requireAuth, async (req: Request, res: R
       fotoOut,
     } = req.body;
 
+    if (!employeeId || !tanggalShift) {
+      return res.status(400).json({ error: 'Data employeeId dan tanggalShift wajib diisi.' });
+    }
+
+    const employee = await findEmployeeFlexible(employeeId);
+    if (!employee || !employee.aktif) {
+      return res.status(403).json({ error: 'Pegawai tidak ditemukan atau berstatus non-aktif.' });
+    }
+    const canonicalEmpId = employee._id.toString();
+    if (req.authUser!.id !== canonicalEmpId) {
+      return res.status(403).json({ error: 'Anda hanya dapat melakukan presensi pulang untuk akun Anda sendiri.' });
+    }
+
     // WAJIB: Foto selfie kamera
     if (!fotoOut || typeof fotoOut !== 'string' || fotoOut.trim().length < 50) {
       return res.status(400).json({ error: 'Presensi Pulang WAJIB menyertakan foto selfie kamera wajah!' });
     }
 
     // Catatan: Lokasi GPS bersifat opsional untuk Absen Pulang (tidak memblokir jika GPS tidak aktif / di luar radius)
-    const record = await AttendanceModel.findOne({ employeeId, tanggalShift });
+    const candidateEmpIds = Array.from(new Set([canonicalEmpId, String(employeeId).trim()]));
+    const record = await AttendanceModel.findOne({
+      employeeId: { $in: candidateEmpIds },
+      tanggalShift,
+    });
     if (!record) {
       return res.status(404).json({ error: 'Rekam absensi masuk tidak ditemukan untuk shift hari ini.' });
     }
@@ -574,12 +802,55 @@ apiRouter.post('/attendance/clock-out', requireAuth, async (req: Request, res: R
 
     record.clockOutAt = new Date();
     record.fotoOut = fotoOut;
-    if (lat !== undefined) record.latOut = Number(lat);
-    if (lng !== undefined) record.lngOut = Number(lng);
-    if (jarak !== undefined) record.jarakOut = Number(jarak);
+    if (lat !== undefined && Number.isFinite(Number(lat))) record.latOut = Number(lat);
+    if (lng !== undefined && Number.isFinite(Number(lng))) record.lngOut = Number(lng);
+    if (jarak !== undefined && Number.isFinite(Number(jarak))) record.jarakOut = Number(jarak);
     await record.save();
 
     res.json({ success: true, record });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 5b. Attendance: On-Demand Photo Fetch (untuk record yang tidak dimuat di payload bootstrap)
+apiRouter.get('/attendance/:id/photos', requireAuth, async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ error: 'ID presensi tidak valid.' });
+    }
+    const record = await AttendanceModel.findById(id, 'employeeId fotoIn fotoOut').lean();
+    if (!record) {
+      return res.status(404).json({ error: 'Data presensi tidak ditemukan.' });
+    }
+
+    const userRoles = req.authUser!.roles || [];
+    const isOwn = String(record.employeeId) === req.authUser!.id;
+    const hasGlobalAccess = userRoles.some((r) =>
+      ['HC', 'IT', 'MANAJEMEN', 'KABID_DUKBIS', 'KACAB'].includes(r)
+    );
+    if (!isOwn && !hasGlobalAccess) {
+      const empOwner = await findEmployeeFlexible(record.employeeId);
+      const supervisorRoles = userRoles.filter((r) => ['KOORDINATOR', 'KABID', 'KAUP'].includes(r));
+      let allowed = false;
+      for (const role of supervisorRoles) {
+        if (await isApproverAuthorizedForSplServer(req.authUser!, empOwner, role)) {
+          allowed = true;
+          break;
+        }
+      }
+      if (!allowed) {
+        return res.status(403).json({ error: 'Anda tidak memiliki akses ke foto presensi pegawai ini.' });
+      }
+    }
+
+    res.json({
+      success: true,
+      id,
+      fotoIn: record.fotoIn || null,
+      fotoOut: record.fotoOut || null,
+    });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -617,9 +888,9 @@ apiRouter.post('/attendance/calibrate-location', requireAuth, requireRoles('HC',
     // Log to Audit Log
     await AuditLogModel.create({
       waktu: new Date(),
-      userId: 'CALIBRATION',
-      userNama: 'Office Geofence Calibrator',
-      userRole: 'HC',
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: resolveMasterActorRole(req.authUser),
       aksi: 'UPDATE_LOCATION_CONFIG',
       objek: 'LOCATION',
       objekId: locationId,
@@ -696,11 +967,12 @@ apiRouter.post('/locations', requireAuth, requireRoles('HC', 'IT'), async (req: 
       if (aktif !== undefined) loc.aktif = Boolean(aktif);
       await loc.save();
 
+      const masterRole = resolveMasterActorRole(req.authUser);
       await AuditLogModel.create({
         waktu: new Date(),
         userId: req.authUser!.id,
         userNama: req.authUser!.nama,
-        userRole: 'HC',
+        userRole: masterRole,
         aksi: 'UPDATE_LOCATION',
         objek: 'LOCATION',
         objekId: loc._id.toString(),
@@ -714,7 +986,7 @@ apiRouter.post('/locations', requireAuth, requireRoles('HC', 'IT'), async (req: 
           radiusMeter: loc.radiusMeter,
           aktif: loc.aktif,
         },
-        alasan: `Konfigurasi titik lokasi ${loc.nama} diperbarui oleh HC ${req.authUser!.nama}`,
+        alasan: `Konfigurasi titik lokasi ${loc.nama} diperbarui oleh ${masterRole} ${req.authUser!.nama}`,
       });
     } else {
       if (!nama || !String(nama).trim()) {
@@ -732,11 +1004,12 @@ apiRouter.post('/locations', requireAuth, requireRoles('HC', 'IT'), async (req: 
         qrSecret: `SEC-${Date.now()}`,
       });
 
+      const masterRole = resolveMasterActorRole(req.authUser);
       await AuditLogModel.create({
         waktu: new Date(),
         userId: req.authUser!.id,
         userNama: req.authUser!.nama,
-        userRole: 'HC',
+        userRole: masterRole,
         aksi: 'CREATE_LOCATION',
         objek: 'LOCATION',
         objekId: loc._id.toString(),
@@ -748,7 +1021,7 @@ apiRouter.post('/locations', requireAuth, requireRoles('HC', 'IT'), async (req: 
           radiusMeter: loc.radiusMeter,
           aktif: loc.aktif,
         },
-        alasan: `Titik lokasi baru ${loc.nama} ditambahkan oleh HC ${req.authUser!.nama}`,
+        alasan: `Titik lokasi baru ${loc.nama} ditambahkan oleh ${masterRole} ${req.authUser!.nama}`,
       });
     }
 
@@ -817,12 +1090,13 @@ apiRouter.delete('/locations/:id', requireAuth, requireRoles('HC', 'IT'), async 
       });
     }
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await LocationModel.deleteOne({ _id: loc._id });
     await AuditLogModel.create({
       waktu: new Date(),
       userId: req.authUser!.id,
       userNama: req.authUser!.nama,
-      userRole: 'HC',
+      userRole: masterRole,
       aksi: 'DELETE_LOCATION',
       objek: 'LOCATION',
       objekId: loc._id.toString(),
@@ -831,8 +1105,8 @@ apiRouter.delete('/locations/:id', requireAuth, requireRoles('HC', 'IT'), async 
         ? { migratedEmployees: migratedCount, replacementLocationId, replacementLocNama }
         : undefined,
       alasan: replacementLocationId
-        ? `Lokasi ${loc.nama} dihapus oleh HC ${req.authUser!.nama} (${migratedCount} pegawai dipindahkan ke ${replacementLocNama})`
-        : `Lokasi ${loc.nama} dihapus oleh HC ${req.authUser!.nama}`,
+        ? `Lokasi ${loc.nama} dihapus oleh ${masterRole} ${req.authUser!.nama} (${migratedCount} pegawai dipindahkan ke ${replacementLocNama})`
+        : `Lokasi ${loc.nama} dihapus oleh ${masterRole} ${req.authUser!.nama}`,
     });
 
     res.json({
@@ -959,11 +1233,12 @@ apiRouter.post('/schedules', requireAuth, requireRoles('HC', 'IT'), async (req: 
       );
     }
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await AuditLogModel.create({
       waktu: new Date(),
       userId: req.authUser!.id,
       userNama: req.authUser!.nama,
-      userRole: 'HC',
+      userRole: masterRole,
       aksi: isNew ? 'CREATE_SCHEDULE' : 'UPDATE_SCHEDULE',
       objek: 'SCHEDULE',
       objekId: sch._id.toString(),
@@ -975,7 +1250,7 @@ apiRouter.post('/schedules', requireAuth, requireRoles('HC', 'IT'), async (req: 
         aktif: sch.aktif,
         syncedTeamsCount: syncedTeamsRes.modifiedCount || 0,
       },
-      alasan: `Konfigurasi Master Jadwal ${sch.nama} (${sch.kode}) disimpan oleh HC ${req.authUser!.nama}`,
+      alasan: `Konfigurasi Master Jadwal ${sch.nama} (${sch.kode}) disimpan oleh ${masterRole} ${req.authUser!.nama}`,
     });
 
     res.json({ success: true, schedule: sch, isNew, syncedTeamsCount: syncedTeamsRes.modifiedCount || 0 });
@@ -1018,17 +1293,18 @@ apiRouter.delete('/schedules/:id', requireAuth, requireRoles('HC', 'IT'), async 
       return res.status(404).json({ error: 'Jadwal tidak ditemukan di database.' });
     }
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await ScheduleModel.deleteOne({ _id: sch._id });
     await AuditLogModel.create({
       waktu: new Date(),
       userId: req.authUser!.id,
       userNama: req.authUser!.nama,
-      userRole: 'HC',
+      userRole: masterRole,
       aksi: 'DELETE_SCHEDULE',
       objek: 'SCHEDULE',
       objekId: sch._id.toString(),
       nilaiLama: { kode: sch.kode, nama: sch.nama },
-      alasan: `Master jadwal ${sch.nama} (${sch.kode}) dihapus oleh HC ${req.authUser!.nama}`,
+      alasan: `Master jadwal ${sch.nama} (${sch.kode}) dihapus oleh ${masterRole} ${req.authUser!.nama}`,
     });
 
     res.json({ success: true, deletedId: sch._id.toString() });
@@ -1069,8 +1345,11 @@ apiRouter.post('/attendance/manual-correct', requireAuth, requireRoles('HC', 'IT
       record = await AttendanceModel.findOne({ employeeId: resolvedEmpId, tanggalShift });
     }
 
-    const actorName = req.authUser!.nama || operatorNama || 'HC Officer';
-    const actorRole = operatorRole || req.authUser!.roles?.[0] || 'HC';
+    const actorName = req.authUser!.nama || 'HC Officer';
+    const actorRole =
+      operatorRole && req.authUser!.roles.includes(String(operatorRole))
+        ? String(operatorRole)
+        : req.authUser!.roles?.[0] || 'HC';
 
     if (!record) {
       if (!resolvedEmpId || !tanggalShift) {
@@ -1394,19 +1673,152 @@ apiRouter.delete('/overtime/draft/:id', requireAuth, async (req: Request, res: R
   }
 });
 
-// Helper server-side kalkulasi biaya lembur PP 36/2021
+// Helper server-side menentukan selisih hari kalender (UTC, bebas bias timezone server)
+function selisihHariUtcServer(tanggalA: string, tanggalB: string): number {
+  const msPerHari = 24 * 60 * 60 * 1000;
+  const a = new Date(`${tanggalA}T00:00:00Z`).getTime();
+  const b = new Date(`${tanggalB}T00:00:00Z`).getTime();
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 0;
+  return Math.floor((a - b) / msPerHari);
+}
+
+// Helper server-side menentukan apakah tanggal adalah jadwal OFF bagi pegawai
+async function isEmployeeDayOffServer(
+  empDoc: any,
+  tanggal: string,
+  teamDoc: any,
+  schDoc: any,
+  candidateEmpIds: string[]
+): Promise<boolean> {
+  if (!tanggal) return false;
+
+  const overrideRoster = await RosterModel.findOne({
+    employeeId: { $in: candidateEmpIds },
+    tanggal,
+    source: 'OVERRIDE',
+  }).lean();
+  if (overrideRoster) {
+    return overrideRoster.shift === 'OFF';
+  }
+
+  const isSteadyDay = schDoc
+    ? schDoc.kategori === 'STEADY_DAY'
+    : empDoc?.tipeJadwalId === 'STEADY_DAY';
+
+  if (!teamDoc && isSteadyDay) {
+    const dayOfWeek = new Date(`${tanggal}T00:00:00Z`).getUTCDay();
+    const workDays = Number(schDoc?.hariKerjaPerMinggu ?? 5);
+    if (workDays >= 7) return false;
+    if (workDays === 6) return dayOfWeek === 0;
+    return dayOfWeek === 0 || dayOfWeek === 6;
+  }
+
+  if (teamDoc) {
+    const livePhases =
+      Array.isArray(schDoc?.cyclePhases) && schDoc.cyclePhases.length > 0
+        ? schDoc.cyclePhases
+        : Array.isArray(teamDoc.cyclePhases) && teamDoc.cyclePhases.length > 0
+        ? teamDoc.cyclePhases
+        : null;
+
+    if (livePhases) {
+      const totalHariSiklus = livePhases.reduce(
+        (acc: number, p: any) => acc + (Number(p?.jumlahHari) || 0),
+        0
+      );
+      if (totalHariSiklus > 0) {
+        const selisih = selisihHariUtcServer(tanggal, teamDoc.tanggalAwalRotasi || '2026-01-01');
+        const offset = Number(teamDoc.offsetRotasi || 0);
+        const hariSiklus = (((selisih + offset) % totalHariSiklus) + totalHariSiklus) % totalHariSiklus;
+        let akumulasi = 0;
+        for (const p of livePhases) {
+          const jml = Number(p?.jumlahHari) || 0;
+          if (hariSiklus >= akumulasi && hariSiklus < akumulasi + jml) {
+            return p?.tipeShift === 'OFF';
+          }
+          akumulasi += jml;
+        }
+      }
+    }
+
+    if (Array.isArray(teamDoc.pola) && teamDoc.pola.length > 0) {
+      const selisih = selisihHariUtcServer(tanggal, teamDoc.tanggalAwalRotasi || '2026-01-01');
+      const offset = Number(teamDoc.offsetRotasi || 0);
+      const len = teamDoc.pola.length;
+      const idx = (((selisih + offset) % len) + len) % len;
+      return teamDoc.pola[idx] === 'OFF';
+    }
+  }
+
+  if (Array.isArray(schDoc?.cyclePhases) && schDoc.cyclePhases.length > 0) {
+    const totalHariSiklus = schDoc.cyclePhases.reduce(
+      (acc: number, p: any) => acc + (Number(p?.jumlahHari) || 0),
+      0
+    );
+    if (totalHariSiklus > 0) {
+      const selisih = selisihHariUtcServer(tanggal, '2026-01-01');
+      const hariSiklus = ((selisih % totalHariSiklus) + totalHariSiklus) % totalHariSiklus;
+      let akumulasi = 0;
+      for (const p of schDoc.cyclePhases) {
+        const jml = Number(p?.jumlahHari) || 0;
+        if (hariSiklus >= akumulasi && hariSiklus < akumulasi + jml) {
+          return p?.tipeShift === 'OFF';
+        }
+        akumulasi += jml;
+      }
+    }
+  }
+
+  const dayOfWeek = new Date(`${tanggal}T00:00:00Z`).getUTCDay();
+  return dayOfWeek === 0 || dayOfWeek === 6;
+}
+
+function resolvePengaliServer(
+  jamKe: number,
+  jenisHari: 'KERJA_BIASA' | 'LIBUR_5_HARI' | 'LIBUR_6_HARI',
+  rates: Array<{ jamDari: number; jamSampai: number; pengali: number }>
+): number {
+  const jamStart = jamKe - 1;
+  const matched = rates.find((r) => jamStart >= r.jamDari && jamStart < r.jamSampai);
+  if (matched) return Number(matched.pengali);
+
+  if (jenisHari === 'KERJA_BIASA') {
+    return jamKe === 1 ? 1.5 : 2.0;
+  }
+  if (jenisHari === 'LIBUR_5_HARI') {
+    if (jamKe <= 8) return 2.0;
+    if (jamKe === 9) return 3.0;
+    return 4.0;
+  }
+  // LIBUR_6_HARI
+  if (jamKe <= 7) return 2.0;
+  if (jamKe === 8) return 3.0;
+  return 4.0;
+}
+
+// Helper server-side kalkulasi biaya lembur PP 36/2021 (mendukung Hari Kerja Biasa, Hari OFF, & Hari Libur Nasional)
 async function calculateSplHasilServer(spl: any) {
-  const salaryDoc = await SalaryModel.findOne({ employeeId: spl.employeeId }).sort({ berlakuMulai: -1, createdAt: -1 });
-  const upahTetap = salaryDoc ? (salaryDoc.upahPokok + salaryDoc.tunjanganTetap) : 0;
+  const empDoc = await findEmployeeFlexible(spl.employeeId);
+  const canonicalEmpId = empDoc ? empDoc._id.toString() : String(spl.employeeId);
+  const candidateEmpIds = Array.from(new Set([canonicalEmpId, String(spl.employeeId)]));
+
+  const salaryDoc = await SalaryModel.findOne({ employeeId: { $in: candidateEmpIds } })
+    .sort({ berlakuMulai: -1, createdAt: -1 })
+    .lean();
+  const upahTetap = salaryDoc ? (Number(salaryDoc.upahPokok || 0) + Number(salaryDoc.tunjanganTetap || 0)) : 0;
   const upahPerJam = Math.round((upahTetap / 173) * 100) / 100;
 
   let normalHours = 8;
-  const empDoc = isValidObjectId(spl.employeeId) ? await EmployeeModel.findById(spl.employeeId).lean() : null;
+  let teamDoc: any = null;
+  let schDoc: any = null;
+
   if (empDoc) {
-    const teamDoc = empDoc.teamId && isValidObjectId(empDoc.teamId) ? await TeamModel.findById(empDoc.teamId).lean() : null;
+    teamDoc = empDoc.teamId && isValidObjectId(empDoc.teamId)
+      ? await TeamModel.findById(empDoc.teamId).lean()
+      : null;
     const schRef = teamDoc?.jadwalId || empDoc.tipeJadwalId;
     if (schRef) {
-      const schDoc = await ScheduleModel.findOne({
+      schDoc = await ScheduleModel.findOne({
         $or: [{ kode: schRef }, ...(isValidObjectId(schRef) ? [{ _id: schRef }] : [])],
       }).lean();
       if (schDoc && Number(schDoc.jamKerjaNormal) > 0) {
@@ -1415,17 +1827,40 @@ async function calculateSplHasilServer(spl: any) {
     }
   }
 
-  let jamAktual = spl.totalJam;
-  const attendance = await AttendanceModel.findOne({ employeeId: spl.employeeId, tanggalShift: spl.tanggal });
+  const dayIsOff = await isEmployeeDayOffServer(empDoc, spl.tanggal, teamDoc, schDoc, candidateEmpIds);
+  const holidayDoc = await HolidayModel.findOne({
+    tanggal: spl.tanggal,
+    $or: [
+      { lokasiId: null },
+      { lokasiId: '' },
+      { lokasiId: { $exists: false } },
+      ...(empDoc?.lokasiId ? [{ lokasiId: empDoc.lokasiId }] : []),
+    ],
+  }).lean();
+
+  const isLiburOrHoliday = dayIsOff || Boolean(holidayDoc);
+  const jenisHari: 'KERJA_BIASA' | 'LIBUR_5_HARI' | 'LIBUR_6_HARI' = isLiburOrHoliday
+    ? (schDoc && Number(schDoc.hariKerjaPerMinggu) === 6 ? 'LIBUR_6_HARI' : 'LIBUR_5_HARI')
+    : 'KERJA_BIASA';
+
+  let jamAktual = Number(spl.totalJam) || 0;
+  const attendance = await AttendanceModel.findOne({
+    employeeId: { $in: candidateEmpIds },
+    tanggalShift: spl.tanggal,
+  }).lean();
   if (attendance && attendance.clockInAt && attendance.clockOutAt) {
     const inMs = new Date(attendance.clockInAt).getTime();
     const outMs = new Date(attendance.clockOutAt).getTime();
-    const totalDurasiJam = (outMs - inMs) / (1000 * 60 * 60);
-    const calcAktual = Math.max(0, Math.round((totalDurasiJam - normalHours) * 10) / 10);
+    const totalDurasiJam = Math.max(0, (outMs - inMs) / (1000 * 60 * 60));
+    const calcAktual = isLiburOrHoliday
+      ? Math.round(totalDurasiJam * 10) / 10
+      : Math.max(0, Math.round((totalDurasiJam - normalHours) * 10) / 10);
     if (calcAktual > 0) jamAktual = calcAktual;
   }
 
-  const jamDisetujui = spl.totalJam;
+  const customRates = await OvertimeRateModel.find({ jenisHari }).lean();
+
+  const jamDisetujui = Number(spl.totalJam) || 0;
   const jamTerhitung = Math.max(0, Math.min(jamDisetujui, jamAktual));
   const rincian: Array<{ jamKe: number; pengali: number; upahPerJam: number; nominal: number }> = [];
   let totalNominal = 0;
@@ -1434,7 +1869,7 @@ async function calculateSplHasilServer(spl: any) {
   const fractionalHour = jamTerhitung - fullHours;
 
   for (let j = 1; j <= fullHours; j++) {
-    const pengali = j === 1 ? 1.5 : 2.0;
+    const pengali = resolvePengaliServer(j, jenisHari, customRates);
     const subtotal = Math.round(pengali * upahPerJam);
     totalNominal += subtotal;
     rincian.push({
@@ -1447,7 +1882,7 @@ async function calculateSplHasilServer(spl: any) {
 
   if (fractionalHour > 0) {
     const jamKe = fullHours + 1;
-    const pengali = jamKe === 1 ? 1.5 : 2.0;
+    const pengali = resolvePengaliServer(jamKe, jenisHari, customRates);
     const subtotal = Math.round(fractionalHour * pengali * upahPerJam);
     totalNominal += subtotal;
     rincian.push({
@@ -1462,7 +1897,7 @@ async function calculateSplHasilServer(spl: any) {
     jamDisetujui,
     jamAktual,
     jamDibayar: jamTerhitung,
-    jenisHari: 'KERJA_BIASA',
+    jenisHari,
     upahPerJam,
     rincian,
     nominal: Math.round(totalNominal),
@@ -1472,9 +1907,16 @@ async function calculateSplHasilServer(spl: any) {
 // 9. Overtime: Approve SPL (Tiered Approval Level 1 -> 2 Kabid/Ka.UP -> 3 Kabid Dukbis -> 4 Kacab)
 apiRouter.post('/overtime/approve', requireAuth, requireRoles('KOORDINATOR', 'KABID', 'KAUP', 'KABID_DUKBIS', 'KACAB', 'HC'), async (req: Request, res: Response) => {
   try {
-    const { splId, approverId, approverNama, approverRole, catatan = 'Disetujui' } = req.body;
+    const { splId, approverRole, catatan = 'Disetujui' } = req.body;
     if (!splId || !approverRole) {
       return res.status(400).json({ error: 'splId dan approverRole wajib diisi.' });
+    }
+
+    const userRoles = req.authUser!.roles || [];
+    if (!userRoles.includes(approverRole)) {
+      return res.status(403).json({
+        error: `Akses ditolak: Akun Anda tidak memiliki kewenangan peran ${approverRole}.`,
+      });
     }
 
     const spl = await OvertimeRequestModel.findById(splId);
@@ -1482,15 +1924,24 @@ apiRouter.post('/overtime/approve', requireAuth, requireRoles('KOORDINATOR', 'KA
       return res.status(404).json({ error: 'Pengajuan SPL tidak ditemukan.' });
     }
 
-    const isHc = approverRole === 'HC';
     const splOwner = await findEmployeeFlexible(spl.employeeId);
+    const isAuthorized = await isApproverAuthorizedForSplServer(req.authUser!, splOwner, approverRole);
+    if (!isAuthorized) {
+      return res.status(403).json({
+        error: 'Akses ditolak: Pegawai pemilik SPL ini tidak berada di bawah hirarki pengawasan Anda.',
+      });
+    }
+
+    const canonicalApproverId = req.authUser!.id;
+    const canonicalApproverNama = req.authUser!.nama;
+    const isHc = approverRole === 'HC';
 
     if (spl.status === 'MENUNGGU_KOORDINATOR' && (approverRole === 'KOORDINATOR' || isHc)) {
       spl.status = resolveNextSplStatusServer('MENUNGGU_KOORDINATOR', splOwner) as any;
       spl.approvals.push({
         level: 1,
-        approverId,
-        approverNama,
+        approverId: canonicalApproverId,
+        approverNama: canonicalApproverNama,
         keputusan: 'DISETUJUI',
         catatan,
         waktu: new Date(),
@@ -1500,41 +1951,35 @@ apiRouter.post('/overtime/approve', requireAuth, requireRoles('KOORDINATOR', 'KA
       spl.status = resolveNextSplStatusServer('MENUNGGU_KABID', splOwner) as any;
       spl.approvals.push({
         level: 2,
-        approverId,
-        approverNama,
+        approverId: canonicalApproverId,
+        approverNama: canonicalApproverNama,
         keputusan: 'DISETUJUI',
         catatan,
         waktu: new Date(),
       });
-      if (!spl.hasil || !Array.isArray(spl.hasil.rincian) || spl.hasil.rincian.length === 0) {
-        spl.hasil = await calculateSplHasilServer(spl);
-      }
+      spl.hasil = await calculateSplHasilServer(spl);
     } else if (spl.status === 'MENUNGGU_KABID_DUKBIS' && (approverRole === 'KABID_DUKBIS' || isHc)) {
       spl.status = resolveNextSplStatusServer('MENUNGGU_KABID_DUKBIS', splOwner) as any;
       spl.approvals.push({
         level: 3,
-        approverId,
-        approverNama,
+        approverId: canonicalApproverId,
+        approverNama: canonicalApproverNama,
         keputusan: 'DISETUJUI',
         catatan,
         waktu: new Date(),
       });
-      if (!spl.hasil || !Array.isArray(spl.hasil.rincian) || spl.hasil.rincian.length === 0) {
-        spl.hasil = await calculateSplHasilServer(spl);
-      }
+      spl.hasil = await calculateSplHasilServer(spl);
     } else if (spl.status === 'MENUNGGU_KACAB' && (approverRole === 'KACAB' || isHc)) {
       spl.status = 'DISETUJUI';
       spl.approvals.push({
         level: 4,
-        approverId,
-        approverNama,
+        approverId: canonicalApproverId,
+        approverNama: canonicalApproverNama,
         keputusan: 'DISETUJUI',
         catatan,
         waktu: new Date(),
       });
-      if (!spl.hasil || !Array.isArray(spl.hasil.rincian) || spl.hasil.rincian.length === 0) {
-        spl.hasil = await calculateSplHasilServer(spl);
-      }
+      spl.hasil = await calculateSplHasilServer(spl);
     } else {
       return res.status(400).json({ error: `Status SPL (${spl.status}) tidak sesuai untuk approval oleh ${approverRole}.` });
     }
@@ -1544,8 +1989,8 @@ apiRouter.post('/overtime/approve', requireAuth, requireRoles('KOORDINATOR', 'KA
     // Audit Log
     await AuditLogModel.create({
       waktu: new Date(),
-      userId: approverId || 'SYS',
-      userNama: approverNama,
+      userId: canonicalApproverId,
+      userNama: canonicalApproverNama,
       userRole: approverRole,
       aksi: `APPROVE_OVERTIME_${approverRole}`,
       objek: 'OVERTIME_REQUEST',
@@ -1563,9 +2008,21 @@ apiRouter.post('/overtime/approve', requireAuth, requireRoles('KOORDINATOR', 'KA
 // 10. Overtime: Reject SPL
 apiRouter.post('/overtime/reject', requireAuth, requireRoles('KOORDINATOR', 'KABID', 'KAUP', 'KABID_DUKBIS', 'KACAB', 'HC'), async (req: Request, res: Response) => {
   try {
-    const { splId, approverId, approverNama, approverRole, alasanPenolakan } = req.body;
+    const { splId, approverRole, alasanPenolakan } = req.body;
     if (!splId || !alasanPenolakan) {
       return res.status(400).json({ error: 'splId dan alasanPenolakan wajib diisi.' });
+    }
+
+    const userRoles = req.authUser!.roles || [];
+    const allowedRejectRoles = ['KOORDINATOR', 'KABID', 'KAUP', 'KABID_DUKBIS', 'KACAB', 'HC'];
+    const effectiveRole = approverRole
+      ? String(approverRole)
+      : userRoles.find((r) => allowedRejectRoles.includes(r)) || '';
+
+    if (!effectiveRole || !userRoles.includes(effectiveRole)) {
+      return res.status(403).json({
+        error: `Akses ditolak: Akun Anda tidak memiliki kewenangan peran ${effectiveRole || 'approver'}.`,
+      });
     }
 
     const spl = await OvertimeRequestModel.findById(splId);
@@ -1573,14 +2030,31 @@ apiRouter.post('/overtime/reject', requireAuth, requireRoles('KOORDINATOR', 'KAB
       return res.status(404).json({ error: 'Pengajuan SPL tidak ditemukan.' });
     }
 
+    if (spl.status === 'DRAFT' || spl.status === 'DISETUJUI' || spl.status === 'DITOLAK') {
+      return res.status(400).json({
+        error: `SPL berstatus ${spl.status} tidak dapat ditolak lagi.`,
+      });
+    }
+
+    const splOwner = await findEmployeeFlexible(spl.employeeId);
+    const isAuthorized = await isApproverAuthorizedForSplServer(req.authUser!, splOwner, effectiveRole);
+    if (!isAuthorized) {
+      return res.status(403).json({
+        error: 'Akses ditolak: Pegawai pemilik SPL ini tidak berada di bawah hirarki pengawasan Anda.',
+      });
+    }
+
+    const canonicalApproverId = req.authUser!.id;
+    const canonicalApproverNama = req.authUser!.nama;
+
     const rejectLevel: 1 | 2 | 3 | 4 =
-      approverRole === 'KOORDINATOR'
+      effectiveRole === 'KOORDINATOR'
         ? 1
-        : approverRole === 'KABID' || approverRole === 'KAUP'
+        : effectiveRole === 'KABID' || effectiveRole === 'KAUP'
         ? 2
-        : approverRole === 'KABID_DUKBIS'
+        : effectiveRole === 'KABID_DUKBIS'
         ? 3
-        : approverRole === 'KACAB'
+        : effectiveRole === 'KACAB'
         ? 4
         : spl.status === 'MENUNGGU_KOORDINATOR'
         ? 1
@@ -1595,8 +2069,8 @@ apiRouter.post('/overtime/reject', requireAuth, requireRoles('KOORDINATOR', 'KAB
     spl.hasil = undefined;
     spl.approvals.push({
       level: rejectLevel,
-      approverId,
-      approverNama,
+      approverId: canonicalApproverId,
+      approverNama: canonicalApproverNama,
       keputusan: 'DITOLAK',
       catatan: alasanPenolakan,
       waktu: new Date(),
@@ -1606,9 +2080,9 @@ apiRouter.post('/overtime/reject', requireAuth, requireRoles('KOORDINATOR', 'KAB
 
     await AuditLogModel.create({
       waktu: new Date(),
-      userId: approverId,
-      userNama: approverNama,
-      userRole: approverRole,
+      userId: canonicalApproverId,
+      userNama: canonicalApproverNama,
+      userRole: effectiveRole,
       aksi: 'REJECT_OVERTIME',
       objek: 'OVERTIME_REQUEST',
       objekId: splId,
@@ -1622,12 +2096,17 @@ apiRouter.post('/overtime/reject', requireAuth, requireRoles('KOORDINATOR', 'KAB
 });
 
 // 11. Overtime: Batch Approve Shift Auto Overtime (Langsung hitung biaya lembur saat disetujui Koordinator)
-apiRouter.post('/overtime/batch-approve-shift', requireAuth, requireRoles('KOORDINATOR', 'KABID', 'KAUP', 'KABID_DUKBIS', 'KACAB', 'HC'), async (req: Request, res: Response) => {
+apiRouter.post('/overtime/batch-approve-shift', requireAuth, requireRoles('KOORDINATOR', 'HC'), async (req: Request, res: Response) => {
   try {
-    const { splIds, approverId, approverNama } = req.body;
+    const { splIds } = req.body;
     if (!Array.isArray(splIds) || splIds.length === 0) {
       return res.status(400).json({ error: 'Daftar ID SPL kosong.' });
     }
+
+    const userRoles = req.authUser!.roles || [];
+    const effectiveRole = userRoles.includes('KOORDINATOR') ? 'KOORDINATOR' : 'HC';
+    const canonicalApproverId = req.authUser!.id;
+    const canonicalApproverNama = req.authUser!.nama;
 
     const splList = await OvertimeRequestModel.find({
       _id: { $in: splIds },
@@ -1638,11 +2117,14 @@ apiRouter.post('/overtime/batch-approve-shift', requireAuth, requireRoles('KOORD
     let modifiedCount = 0;
     for (const spl of splList) {
       const splOwner = await findEmployeeFlexible(spl.employeeId);
+      const allowed = await isApproverAuthorizedForSplServer(req.authUser!, splOwner, effectiveRole);
+      if (!allowed) continue;
+
       spl.status = resolveNextSplStatusServer('MENUNGGU_KOORDINATOR', splOwner) as any;
       spl.approvals.push({
         level: 1,
-        approverId,
-        approverNama,
+        approverId: canonicalApproverId,
+        approverNama: canonicalApproverNama,
         keputusan: 'DISETUJUI',
         catatan: 'Batch approve lembur shift otomatis oleh Koordinator',
         waktu: new Date(),
@@ -1808,7 +2290,7 @@ apiRouter.post('/employees', requireAuth, requireRoles('HC', 'IT'), async (req: 
         klien: klien || undefined,
         jabatan: jabatan || 'Staff Operasional',
         golongan: golongan || 'II/A',
-        berhakLembur: berhakLembur !== undefined ? berhakLembur : (kategori === 'PTT_PROJECT'),
+        berhakLembur: berhakLembur !== undefined ? Boolean(berhakLembur) : true,
         tipeJadwalId: resolvedTipeJadwalId,
         teamId: teamId || null,
         koordinatorId: koordinatorId || null,
@@ -2028,16 +2510,17 @@ apiRouter.post('/employees/reset-password', requireAuth, requireRoles('HC', 'IT'
     // Cabut seluruh token sesi aktif pegawai tersebut setelah reset password
     revokeAllUserSessions(emp._id.toString());
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await AuditLogModel.create({
       waktu: new Date(),
-      userId: actorId || req.authUser!.id,
-      userNama: actorNama || req.authUser!.nama,
-      userRole: 'HC',
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: masterRole,
       aksi: 'HC_RESET_PASSWORD',
       objek: 'EMPLOYEE',
       objekId: emp._id.toString(),
       nilaiBaru: { npp: emp.npp, nama: emp.nama, mustChangePassword: true },
-      alasan: `Reset kata sandi pegawai ${emp.nama} (${emp.npp}) ke default password123 oleh HC`,
+      alasan: `Reset kata sandi pegawai ${emp.nama} (${emp.npp}) ke default password123 oleh ${masterRole}`,
     });
 
     const empObj = emp.toObject();
@@ -2378,16 +2861,17 @@ apiRouter.post('/attendance/leave', requireAuth, requireRoles('HC', 'IT'), async
       });
     }
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await AuditLogModel.create({
       waktu: new Date(),
       userId: req.authUser!.id,
       userNama: actorName,
-      userRole: 'HC',
+      userRole: masterRole,
       aksi: `RECORD_${status}`,
       objek: 'ATTENDANCE',
       objekId: record._id.toString(),
       nilaiBaru: { employeeId: canonicalEmpId, tanggalShift, status, catatan },
-      alasan: `Pencatatan status ${status} pegawai oleh HC ${actorName}`,
+      alasan: `Pencatatan status ${status} pegawai oleh ${masterRole} ${actorName}`,
     });
 
     res.json({ success: true, record });
@@ -2488,11 +2972,12 @@ apiRouter.post('/roster/override', requireAuth, requireRoles('HC', 'IT'), async 
       { upsert: true, new: true }
     );
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await AuditLogModel.create({
       waktu: new Date(),
       userId: req.authUser!.id,
       userNama: req.authUser!.nama,
-      userRole: 'HC',
+      userRole: masterRole,
       aksi: 'OVERRIDE_ROSTER',
       objek: 'ROSTER',
       objekId: roster._id.toString(),
@@ -2503,7 +2988,7 @@ apiRouter.post('/roster/override', requireAuth, requireRoles('HC', 'IT'), async 
         jamMulai: resolvedJamMulai,
         jamSelesai: resolvedJamSelesai,
       },
-      alasan: alasan ? String(alasan).trim() : `Override shift tanggal ${tanggal} menjadi ${shift} oleh HC ${req.authUser!.nama}`,
+      alasan: alasan ? String(alasan).trim() : `Override shift tanggal ${tanggal} menjadi ${shift} oleh ${masterRole} ${req.authUser!.nama}`,
     });
 
     res.json({ success: true, roster });
@@ -2709,11 +3194,12 @@ apiRouter.post('/teams', requireAuth, requireRoles('HC', 'IT'), async (req: Requ
       );
     }
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await AuditLogModel.create({
       waktu: new Date(),
       userId: req.authUser!.id,
       userNama: req.authUser!.nama,
-      userRole: 'HC',
+      userRole: masterRole,
       aksi: isNew ? 'CREATE_TEAM' : 'UPDATE_TEAM',
       objek: 'TEAM',
       objekId: team._id.toString(),
@@ -2723,7 +3209,7 @@ apiRouter.post('/teams', requireAuth, requireRoles('HC', 'IT'), async (req: Requ
         jadwalId: team.jadwalId,
         offsetRotasi: team.offsetRotasi,
       },
-      alasan: `Konfigurasi tim ${team.nama} disimpan oleh HC ${req.authUser!.nama}`,
+      alasan: `Konfigurasi tim ${team.nama} disimpan oleh ${masterRole} ${req.authUser!.nama}`,
     });
 
     res.json({ success: true, team, isNew });
@@ -2763,17 +3249,18 @@ apiRouter.delete('/teams/:id', requireAuth, requireRoles('HC', 'IT'), async (req
       return res.status(404).json({ error: 'Tim tidak ditemukan di database.' });
     }
 
+    const masterRole = resolveMasterActorRole(req.authUser);
     await TeamModel.deleteOne({ _id: team._id });
     await AuditLogModel.create({
       waktu: new Date(),
       userId: req.authUser!.id,
       userNama: req.authUser!.nama,
-      userRole: 'HC',
+      userRole: masterRole,
       aksi: 'DELETE_TEAM',
       objek: 'TEAM',
       objekId: team._id.toString(),
       nilaiLama: { nama: team.nama, lokasiId: team.lokasiId },
-      alasan: `Tim ${team.nama} dihapus oleh HC ${req.authUser!.nama}`,
+      alasan: `Tim ${team.nama} dihapus oleh ${masterRole} ${req.authUser!.nama}`,
     });
 
     res.json({ success: true, deletedId: team._id.toString() });
@@ -2851,4 +3338,766 @@ apiRouter.post('/audit-logs', requireAuth, async (req: Request, res: Response) =
     res.status(500).json({ error: err.message });
   }
 });
+
+// ============================================================================
+// 23. KHUSUS HC: Rekap Bulanan (Jam & Nominal Lembur), Paket Arsip ZIP + Foto, & Bersihkan Foto
+// ============================================================================
+function sanitizeFilenamePart(val: string): string {
+  return String(val || 'pegawai')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40) || 'pegawai';
+}
+
+function decodeBase64DataUrlToBuffer(dataUrl: string): { buffer: Buffer; ext: string } | null {
+  if (!dataUrl || typeof dataUrl !== 'string') return null;
+  const trimmed = dataUrl.trim();
+  const match = /^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/s.exec(trimmed);
+  if (match) {
+    const rawExt = match[1].toLowerCase();
+    const ext = rawExt === 'jpeg' ? 'jpg' : rawExt === 'png' ? 'png' : 'jpg';
+    return { buffer: Buffer.from(match[2], 'base64'), ext };
+  }
+  if (trimmed.length > 100 && /^[A-Za-z0-9+/=]+$/.test(trimmed.slice(0, 64))) {
+    return { buffer: Buffer.from(trimmed, 'base64'), ext: 'jpg' };
+  }
+  return null;
+}
+
+async function buildHcMonthlyArchiveBundle(month: string, lokasiIdFilter: string = 'ALL', includePhotos: boolean = false) {
+  const monthPrefixRegex = new RegExp(`^${month}-`);
+  const [locations, employees, salaries, attendancesRaw, splsRaw] = await Promise.all([
+    LocationModel.find().lean(),
+    EmployeeModel.find().sort({ npp: 1 }).lean(),
+    SalaryModel.find().sort({ berlakuMulai: -1, createdAt: -1 }).lean(),
+    AttendanceModel.find({ tanggalShift: monthPrefixRegex })
+      .sort({ tanggalShift: 1, createdAt: 1 })
+      .lean(),
+    OvertimeRequestModel.find({ tanggal: monthPrefixRegex })
+      .sort({ tanggal: 1, createdAt: 1 })
+      .lean(),
+  ]);
+
+  const locMap = new Map(locations.map((l: any) => [l._id.toString(), l]));
+  const latestSalaryMap = new Map<string, any>();
+  for (const sal of salaries as any[]) {
+    const key = String(sal.employeeId);
+    if (!latestSalaryMap.has(key)) latestSalaryMap.set(key, sal);
+  }
+
+  const scopedEmployees =
+    lokasiIdFilter && lokasiIdFilter !== 'ALL'
+      ? (employees as any[]).filter((e) => String(e.lokasiId) === lokasiIdFilter)
+      : (employees as any[]);
+
+  const empById = new Map<string, any>();
+  const empByNpp = new Map<string, any>();
+  for (const e of employees as any[]) {
+    empById.set(e._id.toString(), e);
+    if (e.npp) empByNpp.set(String(e.npp).trim(), e);
+  }
+  const scopedEmpIdSet = new Set(scopedEmployees.map((e) => e._id.toString()));
+
+  const resolveEmp = (ref: string) => empById.get(String(ref)) || empByNpp.get(String(ref));
+
+  const attendances = (attendancesRaw as any[]).filter((a) => {
+    const emp = resolveEmp(a.employeeId);
+    if (!emp) return lokasiIdFilter === 'ALL';
+    return scopedEmpIdSet.has(emp._id.toString());
+  });
+
+  const spls = (splsRaw as any[]).filter((s) => {
+    const emp = resolveEmp(s.employeeId);
+    if (!emp) return lokasiIdFilter === 'ALL';
+    return scopedEmpIdSet.has(emp._id.toString());
+  });
+
+  const lokasiLabel =
+    lokasiIdFilter && lokasiIdFilter !== 'ALL'
+      ? (locMap.get(lokasiIdFilter) as any)?.nama || lokasiIdFilter
+      : 'Semua Lokasi';
+
+  const workbook = new ExcelJS.Workbook();
+  workbook.creator = 'Portal Presensi & Lembur (HC Archive)';
+  workbook.created = new Date();
+
+  // ---- SHEET 1: REKAP KEHADIRAN, GAJI & LEMBUR PER PEGAWAI ----
+  const sheet1 = workbook.addWorksheet('Rekap HC Gaji & Lembur', {
+    views: [{ state: 'frozen', ySplit: 4 }],
+  });
+
+  sheet1.mergeCells('A1:R1');
+  const title1 = sheet1.getCell('A1');
+  title1.value = `REKAPITULASI PRESENSI, JAM LEMBUR & NOMINAL UANG LEMBUR (HC)`;
+  title1.font = { name: 'Arial', size: 13, bold: true, color: { argb: 'FF0F172A' } };
+  title1.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  sheet1.mergeCells('A2:R2');
+  const sub1 = sheet1.getCell('A2');
+  sub1.value = `Periode: ${month} | Lokasi: ${lokasiLabel} | Dihasilkan: ${new Date().toLocaleString('id-ID')}`;
+  sub1.font = { name: 'Arial', size: 10, italic: true, color: { argb: 'FF475569' } };
+  sub1.alignment = { horizontal: 'center', vertical: 'middle' };
+
+  sheet1.addRow([]);
+  const headers1 = [
+    'No',
+    'NPP',
+    'Nama Pegawai',
+    'Kategori',
+    'Lokasi Kerja',
+    'Jabatan',
+    'Golongan',
+    'Hari Hadir',
+    'Terlambat',
+    'Sakit',
+    'Alpha',
+    'Total Jam SPL Diajukan',
+    'Jam Lembur Terhitung',
+    'Upah Pokok (Rp)',
+    'Tunjangan Tetap (Rp)',
+    'Upah Lembur / Jam (Rp)',
+    'Nominal Uang Lembur (Rp)',
+    'Estimasi Gaji Tetap + Lembur (Rp)',
+  ];
+  const headerRow1 = sheet1.addRow(headers1);
+  headerRow1.height = 26;
+  headerRow1.eachCell((c) => {
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    c.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    c.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
+  });
+
+  let sumHadir = 0;
+  let sumTerlambat = 0;
+  let sumSakit = 0;
+  let sumAlpha = 0;
+  let sumJamDiajukan = 0;
+  let sumJamTerhitung = 0;
+  let sumNominalLembur = 0;
+  let sumTakeHome = 0;
+
+  scopedEmployees.forEach((emp, idx) => {
+    const empId = emp._id.toString();
+    const empAtts = attendances.filter((a) => {
+      const r = resolveEmp(a.employeeId);
+      return r ? r._id.toString() === empId : a.employeeId === empId;
+    });
+    const empSpls = spls.filter((s) => {
+      const r = resolveEmp(s.employeeId);
+      return (r ? r._id.toString() === empId : s.employeeId === empId) && s.status === 'DISETUJUI';
+    });
+
+    const hadir = empAtts.filter((a) => a.status === 'HADIR' || a.status === 'TERLAMBAT' || a.status === 'PULANG_CEPAT').length;
+    const terlambat = empAtts.filter((a) => a.status === 'TERLAMBAT').length;
+    const sakit = empAtts.filter((a) => a.status === 'SAKIT').length;
+    const alpha = empAtts.filter((a) => a.status === 'ALPHA').length;
+
+    const jamDiajukan = Math.round(empSpls.reduce((acc, s) => acc + (Number(s.totalJam) || 0), 0) * 10) / 10;
+    const jamTerhitung =
+      Math.round(empSpls.reduce((acc, s) => acc + (Number(s.hasil?.jamDibayar ?? s.totalJam) || 0), 0) * 10) / 10;
+    const nominalLembur = Math.round(empSpls.reduce((acc, s) => acc + (Number(s.hasil?.nominal) || 0), 0));
+
+    const sal = latestSalaryMap.get(empId) || latestSalaryMap.get(emp.npp);
+    const upahPokok = Number(sal?.upahPokok || 0);
+    const tunjanganTetap = Number(sal?.tunjanganTetap || 0);
+    const upahPerJam = Math.round(((upahPokok + tunjanganTetap) / 173) * 100) / 100;
+    const estimasiTotal = upahPokok + tunjanganTetap + nominalLembur;
+
+    sumHadir += hadir;
+    sumTerlambat += terlambat;
+    sumSakit += sakit;
+    sumAlpha += alpha;
+    sumJamDiajukan += jamDiajukan;
+    sumJamTerhitung += jamTerhitung;
+    sumNominalLembur += nominalLembur;
+    sumTakeHome += estimasiTotal;
+
+    const row = sheet1.addRow([
+      idx + 1,
+      emp.npp,
+      emp.nama,
+      emp.kategori,
+      (locMap.get(String(emp.lokasiId)) as any)?.nama || '-',
+      emp.jabatan || '-',
+      emp.golongan || '-',
+      hadir,
+      terlambat,
+      sakit,
+      alpha,
+      jamDiajukan,
+      jamTerhitung,
+      upahPokok,
+      tunjanganTetap,
+      upahPerJam,
+      nominalLembur,
+      estimasiTotal,
+    ]);
+    [14, 15, 16, 17, 18].forEach((colIdx) => {
+      row.getCell(colIdx).numFmt = '#,##0';
+    });
+    [1, 2, 8, 9, 10, 11, 12, 13].forEach((colIdx) => {
+      row.getCell(colIdx).alignment = { horizontal: 'center' };
+    });
+  });
+
+  const totalRow1 = sheet1.addRow([
+    '',
+    'TOTAL',
+    `${scopedEmployees.length} Pegawai`,
+    '',
+    '',
+    '',
+    '',
+    sumHadir,
+    sumTerlambat,
+    sumSakit,
+    sumAlpha,
+    Math.round(sumJamDiajukan * 10) / 10,
+    Math.round(sumJamTerhitung * 10) / 10,
+    '',
+    '',
+    '',
+    sumNominalLembur,
+    sumTakeHome,
+  ]);
+  totalRow1.font = { name: 'Arial', size: 10, bold: true };
+  totalRow1.getCell(17).numFmt = '#,##0';
+  totalRow1.getCell(18).numFmt = '#,##0';
+  totalRow1.eachCell((c) => {
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFF1F5F9' } };
+  });
+
+  [6, 14, 26, 14, 22, 22, 10, 11, 11, 10, 10, 18, 18, 18, 18, 18, 22, 24].forEach((w, i) => {
+    sheet1.getColumn(i + 1).width = w;
+  });
+
+  // ---- SHEET 2: RINCIAN SPL, JAM LEMBUR & NOMINAL ----
+  const sheet2 = workbook.addWorksheet('Rincian SPL & Jam Lembur', {
+    views: [{ state: 'frozen', ySplit: 3 }],
+  });
+  sheet2.mergeCells('A1:O1');
+  const title2 = sheet2.getCell('A1');
+  title2.value = `RINCIAN SURAT PERINTAH LEMBUR (SPL) — PERIODE ${month} (${lokasiLabel})`;
+  title2.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  sheet2.addRow([]);
+
+  const headerRow2 = sheet2.addRow([
+    'Tanggal',
+    'NPP',
+    'Nama Pegawai',
+    'Kategori',
+    'Lokasi Kerja',
+    'Tipe SPL',
+    'Status SPL',
+    'Jam Mulai',
+    'Jam Selesai',
+    'Jam Diajukan',
+    'Jam Terhitung',
+    'Jenis Hari / Tarif',
+    'Upah 1 Jam (Rp)',
+    'Nominal Lembur (Rp)',
+    'Rincian Kegiatan Per Jam',
+  ]);
+  headerRow2.height = 24;
+  headerRow2.eachCell((c) => {
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
+    c.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    c.alignment = { vertical: 'middle', horizontal: 'center' };
+  });
+
+  let approvedSplHours = 0;
+  let approvedSplNominal = 0;
+  let approvedSplCount = 0;
+
+  for (const spl of spls) {
+    const emp = resolveEmp(spl.employeeId);
+    const jamTerhitung = Number(spl.hasil?.jamDibayar ?? spl.totalJam ?? 0);
+    const nominal = Number(spl.hasil?.nominal ?? 0);
+    if (spl.status === 'DISETUJUI') {
+      approvedSplCount++;
+      approvedSplHours += jamTerhitung;
+      approvedSplNominal += nominal;
+    }
+
+    const kegiatanText = Array.isArray(spl.items)
+      ? spl.items.map((it: any) => `[Jam ${it.jamKe}] ${it.kegiatan || '-'}`).join(' | ')
+      : '-';
+
+    const row = sheet2.addRow([
+      spl.tanggal,
+      emp?.npp || '-',
+      emp?.nama || spl.employeeId,
+      emp?.kategori || '-',
+      emp ? (locMap.get(String(emp.lokasiId)) as any)?.nama || '-' : '-',
+      spl.tipe,
+      spl.status,
+      spl.jamMulai,
+      spl.jamSelesai,
+      Number(spl.totalJam || 0),
+      jamTerhitung,
+      spl.hasil?.jenisHari || 'KERJA_BIASA',
+      Number(spl.hasil?.upahPerJam || 0),
+      nominal,
+      kegiatanText,
+    ]);
+    row.getCell(13).numFmt = '#,##0';
+    row.getCell(14).numFmt = '#,##0';
+  }
+  [13, 14, 26, 14, 22, 16, 22, 11, 11, 13, 13, 18, 16, 20, 48].forEach((w, i) => {
+    sheet2.getColumn(i + 1).width = w;
+  });
+
+  // ---- SHEET 3: LOG PRESENSI HARIAN & REFERENSI FOTO ----
+  const sheet3 = workbook.addWorksheet('Log Presensi & Foto', {
+    views: [{ state: 'frozen', ySplit: 3 }],
+  });
+  sheet3.mergeCells('A1:N1');
+  const title3 = sheet3.getCell('A1');
+  title3.value = `LOG PRESENSI HARIAN & REFERENSI ARSIP FOTO — PERIODE ${month} (${lokasiLabel})`;
+  title3.font = { name: 'Arial', size: 12, bold: true, color: { argb: 'FF0F172A' } };
+  sheet3.addRow([]);
+
+  const headerRow3 = sheet3.addRow([
+    'Tanggal Shift',
+    'NPP',
+    'Nama Pegawai',
+    'Lokasi Kerja',
+    'Jam Masuk',
+    'Jam Pulang',
+    'Status',
+    'Metode',
+    'Jarak Masuk (m)',
+    'Status Foto Masuk',
+    'Status Foto Pulang',
+    'File Foto Masuk (ZIP)',
+    'File Foto Pulang (ZIP)',
+    'Catatan / Koreksi',
+  ]);
+  headerRow3.height = 24;
+  headerRow3.eachCell((c) => {
+    c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
+    c.font = { name: 'Arial', size: 10, bold: true, color: { argb: 'FFFFFFFF' } };
+    c.alignment = { vertical: 'middle', horizontal: 'center' };
+  });
+
+  const photoFiles: Array<{ zipPath: string; buffer: Buffer }> = [];
+  let totalPhotos = 0;
+  let totalPhotoBytes = 0;
+
+  for (const att of attendances) {
+    const emp = resolveEmp(att.employeeId);
+    const nppClean = sanitizeFilenamePart(emp?.npp || att.employeeId);
+    const namaClean = sanitizeFilenamePart(emp?.nama || 'pegawai');
+
+    const decodedIn = att.fotoIn ? decodeBase64DataUrlToBuffer(att.fotoIn) : null;
+    const decodedOut = att.fotoOut ? decodeBase64DataUrlToBuffer(att.fotoOut) : null;
+
+    let fileInPath = '-';
+    let fileOutPath = '-';
+
+    if (decodedIn) {
+      totalPhotos++;
+      totalPhotoBytes += decodedIn.buffer.length;
+      fileInPath = `foto_presensi/${nppClean}_${namaClean}_${att.tanggalShift}_masuk.${decodedIn.ext}`;
+      if (includePhotos) {
+        photoFiles.push({ zipPath: fileInPath, buffer: decodedIn.buffer });
+      }
+    }
+
+    if (decodedOut) {
+      totalPhotos++;
+      totalPhotoBytes += decodedOut.buffer.length;
+      fileOutPath = `foto_presensi/${nppClean}_${namaClean}_${att.tanggalShift}_pulang.${decodedOut.ext}`;
+      if (includePhotos) {
+        photoFiles.push({ zipPath: fileOutPath, buffer: decodedOut.buffer });
+      }
+    }
+
+    sheet3.addRow([
+      att.tanggalShift,
+      emp?.npp || '-',
+      emp?.nama || att.employeeId,
+      emp ? (locMap.get(String(emp.lokasiId)) as any)?.nama || '-' : '-',
+      att.clockInAt ? new Date(att.clockInAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '-',
+      att.clockOutAt ? new Date(att.clockOutAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' }) : '-',
+      att.status,
+      att.metode,
+      att.jarakIn ?? '-',
+      decodedIn ? 'Tersimpan' : att.clockInAt ? 'Sudah Dibersihkan / Kosong' : '-',
+      decodedOut ? 'Tersimpan' : att.clockOutAt ? 'Sudah Dibersihkan / Kosong' : '-',
+      fileInPath,
+      fileOutPath,
+      att.alasanKoreksi || att.catatan || '-',
+    ]);
+  }
+  [14, 14, 26, 22, 12, 12, 14, 10, 14, 22, 22, 42, 42, 34].forEach((w, i) => {
+    sheet3.getColumn(i + 1).width = w;
+  });
+
+  const excelRaw = await workbook.xlsx.writeBuffer();
+  const excelBuffer = Buffer.from(excelRaw as ArrayBuffer);
+
+  return {
+    excelBuffer,
+    photoFiles,
+    summary: {
+      month,
+      lokasiLabel,
+      totalEmployees: scopedEmployees.length,
+      totalAttendances: attendances.length,
+      totalSpls: spls.length,
+      approvedSplCount,
+      approvedSplHours: Math.round(approvedSplHours * 10) / 10,
+      approvedSplNominal: Math.round(approvedSplNominal),
+      totalPhotos,
+      totalPhotoBytes,
+    },
+  };
+}
+
+// 23a. HC: Ringkasan Kapasitas DB & Status Arsip Per Bulan (Khusus HC)
+apiRouter.get('/hc/archive-summary', requireAuth, requireRoles('HC'), async (req: Request, res: Response) => {
+  try {
+    const lokasiIdFilter = typeof req.query.lokasiId === 'string' && req.query.lokasiId.trim()
+      ? req.query.lokasiId.trim()
+      : 'ALL';
+
+    const employees = await EmployeeModel.find({}, '_id npp lokasiId').lean();
+    const scopedIds = new Set<string>();
+    const scopedAllRefs = new Set<string>();
+    for (const e of employees as any[]) {
+      if (lokasiIdFilter === 'ALL' || String(e.lokasiId) === lokasiIdFilter) {
+        scopedIds.add(e._id.toString());
+        scopedAllRefs.add(e._id.toString());
+        if (e.npp) scopedAllRefs.add(String(e.npp));
+      }
+    }
+
+    const attMatch: any = {};
+    const splMatch: any = {};
+    if (lokasiIdFilter !== 'ALL') {
+      const refs = Array.from(scopedAllRefs);
+      attMatch.employeeId = { $in: refs };
+      splMatch.employeeId = { $in: refs };
+    }
+
+    const [attAgg, splAgg, dbStats] = await Promise.all([
+      AttendanceModel.aggregate([
+        ...(Object.keys(attMatch).length ? [{ $match: attMatch }] : []),
+        {
+          $project: {
+            month: { $substrCP: ['$tanggalShift', 0, 7] },
+            hasFotoIn: {
+              $cond: [{ $gt: [{ $strLenBytes: { $ifNull: ['$fotoIn', ''] } }, 32] }, 1, 0],
+            },
+            hasFotoOut: {
+              $cond: [{ $gt: [{ $strLenBytes: { $ifNull: ['$fotoOut', ''] } }, 32] }, 1, 0],
+            },
+            fotoInBytes: { $strLenBytes: { $ifNull: ['$fotoIn', ''] } },
+            fotoOutBytes: { $strLenBytes: { $ifNull: ['$fotoOut', ''] } },
+          },
+        },
+        {
+          $group: {
+            _id: '$month',
+            totalAttendances: { $sum: 1 },
+            photoCount: { $sum: { $add: ['$hasFotoIn', '$hasFotoOut'] } },
+            photoBase64Bytes: { $sum: { $add: ['$fotoInBytes', '$fotoOutBytes'] } },
+          },
+        },
+        { $sort: { _id: -1 } },
+      ]),
+      OvertimeRequestModel.aggregate([
+        ...(Object.keys(splMatch).length ? [{ $match: splMatch }] : []),
+        {
+          $project: {
+            month: { $substrCP: ['$tanggal', 0, 7] },
+            isApproved: { $cond: [{ $eq: ['$status', 'DISETUJUI'] }, 1, 0] },
+            jamDibayar: {
+              $cond: [
+                { $eq: ['$status', 'DISETUJUI'] },
+                { $ifNull: ['$hasil.jamDibayar', '$totalJam'] },
+                0,
+              ],
+            },
+            nominal: {
+              $cond: [
+                { $eq: ['$status', 'DISETUJUI'] },
+                { $ifNull: ['$hasil.nominal', 0] },
+                0,
+              ],
+            },
+          },
+        },
+        {
+          $group: {
+            _id: '$month',
+            totalSpls: { $sum: 1 },
+            approvedSpls: { $sum: '$isApproved' },
+            approvedHours: { $sum: '$jamDibayar' },
+            approvedNominal: { $sum: '$nominal' },
+          },
+        },
+        { $sort: { _id: -1 } },
+      ]),
+      mongoose.connection.db ? mongoose.connection.db.stats() : Promise.resolve(null),
+    ]);
+
+    const monthMap = new Map<string, any>();
+    for (const a of attAgg) {
+      if (!a._id) continue;
+      monthMap.set(a._id, {
+        month: a._id,
+        totalAttendances: a.totalAttendances || 0,
+        photoCount: a.photoCount || 0,
+        photoBytes: Math.round((a.photoBase64Bytes || 0) * 0.75),
+        totalSpls: 0,
+        approvedSpls: 0,
+        approvedHours: 0,
+        approvedNominal: 0,
+      });
+    }
+    for (const s of splAgg) {
+      if (!s._id) continue;
+      const existing = monthMap.get(s._id) || {
+        month: s._id,
+        totalAttendances: 0,
+        photoCount: 0,
+        photoBytes: 0,
+      };
+      monthMap.set(s._id, {
+        ...existing,
+        totalSpls: s.totalSpls || 0,
+        approvedSpls: s.approvedSpls || 0,
+        approvedHours: Math.round((s.approvedHours || 0) * 10) / 10,
+        approvedNominal: Math.round(s.approvedNominal || 0),
+      });
+    }
+
+    const months = Array.from(monthMap.values()).sort((a, b) => b.month.localeCompare(a.month));
+    const totalPhotosStored = months.reduce((acc, m) => acc + (m.photoCount || 0), 0);
+    const totalPhotoBytesStored = months.reduce((acc, m) => acc + (m.photoBytes || 0), 0);
+
+    res.json({
+      success: true,
+      months,
+      storage: {
+        dataSizeBytes: dbStats?.dataSize || 0,
+        storageSizeBytes: dbStats?.storageSize || 0,
+        indexSizeBytes: dbStats?.indexSize || 0,
+        totalAllocatedBytes: (dbStats?.storageSize || 0) + (dbStats?.indexSize || 0),
+        freeTierLimitBytes: 512 * 1024 * 1024,
+        totalPhotosStored,
+        totalPhotoBytesStored,
+      },
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 23b. HC: Tarik Rekap Excel Lengkap (Kehadiran, Jam Lembur & Nominal Uang Lembur - Khusus HC)
+apiRouter.get('/hc/export-rekap-excel', requireAuth, requireRoles('HC'), async (req: Request, res: Response) => {
+  try {
+    const month = typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month.trim())
+      ? req.query.month.trim()
+      : new Date().toISOString().substring(0, 7);
+    const lokasiId = typeof req.query.lokasiId === 'string' && req.query.lokasiId.trim()
+      ? req.query.lokasiId.trim()
+      : 'ALL';
+
+    const { excelBuffer, summary } = await buildHcMonthlyArchiveBundle(month, lokasiId, false);
+
+    await AuditLogModel.create({
+      waktu: new Date(),
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: 'HC',
+      aksi: 'EXPORT_HC_MONTHLY_REKAP',
+      objek: 'HC_ARCHIVE',
+      objekId: month,
+      nilaiBaru: summary,
+      alasan: `HC ${req.authUser!.nama} menarik Rekap Excel Presensi & Lembur (Nominal + Jam) periode ${month} (${summary.lokasiLabel})`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="Rekap_HC_Presensi_Lembur_${month}.xlsx"`);
+    res.send(excelBuffer);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 23c. HC: Unduh Paket Arsip Bulanan (.ZIP berisi Rekap Excel + Seluruh Foto Selfie)
+apiRouter.get('/hc/export-archive-zip', requireAuth, requireRoles('HC'), async (req: Request, res: Response) => {
+  try {
+    const month = typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month.trim())
+      ? req.query.month.trim()
+      : new Date().toISOString().substring(0, 7);
+    const lokasiId = typeof req.query.lokasiId === 'string' && req.query.lokasiId.trim()
+      ? req.query.lokasiId.trim()
+      : 'ALL';
+
+    const { excelBuffer, photoFiles, summary } = await buildHcMonthlyArchiveBundle(month, lokasiId, true);
+
+    const zip = new JSZip();
+    zip.file(`Rekap_HC_Presensi_Lembur_${month}.xlsx`, excelBuffer);
+    for (const pf of photoFiles) {
+      zip.file(pf.zipPath, pf.buffer);
+    }
+
+    const manifestText = [
+      'PAKET ARSIP PRESENSI, LEMBUR & FOTO SELFIE (KHUSUS HC)',
+      '======================================================',
+      `Periode         : ${summary.month}`,
+      `Lokasi          : ${summary.lokasiLabel}`,
+      `Diunduh Oleh    : ${req.authUser!.nama} (HC)`,
+      `Waktu Unduh     : ${new Date().toLocaleString('id-ID')}`,
+      `Total Pegawai   : ${summary.totalEmployees}`,
+      `Total Presensi  : ${summary.totalAttendances}`,
+      `SPL Disetujui   : ${summary.approvedSplCount} dari ${summary.totalSpls} dokumen`,
+      `Total Jam Lembur: ${summary.approvedSplHours} Jam`,
+      `Nominal Lembur  : Rp ${summary.approvedSplNominal.toLocaleString('id-ID')}`,
+      `Total Foto ZIP  : ${summary.totalPhotos} file (${(summary.totalPhotoBytes / (1024 * 1024)).toFixed(2)} MB)`,
+      '',
+      'Catatan: Setelah paket arsip ini disimpan dengan aman, HC dapat menggunakan tombol',
+      '"Bersihkan Foto Bulan Ini" untuk membebaskan kapasitas database tanpa menghapus data rekap angka.',
+    ].join('\n');
+    zip.file('RINGKASAN_ARSIP.txt', manifestText);
+
+    const zipBuffer = await zip.generateAsync({
+      type: 'nodebuffer',
+      compression: 'DEFLATE',
+      compressionOptions: { level: 6 },
+    });
+
+    await AuditLogModel.create({
+      waktu: new Date(),
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: 'HC',
+      aksi: 'DOWNLOAD_ARCHIVE_PACKAGE_HC',
+      objek: 'HC_ARCHIVE',
+      objekId: month,
+      nilaiBaru: { ...summary, zipBytes: zipBuffer.length },
+      alasan: `HC ${req.authUser!.nama} mengunduh Paket Arsip ZIP + Foto periode ${month} (${summary.totalPhotos} foto)`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="Paket_Arsip_HC_${month}.zip"`);
+    res.send(zipBuffer);
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 23d. HC: Bersihkan Foto Selfie Periode Bulanan (Menjaga data angka kehadiran & lembur tetap utuh)
+apiRouter.post('/hc/purge-photos', requireAuth, requireRoles('HC'), async (req: Request, res: Response) => {
+  try {
+    const month = typeof req.body?.month === 'string' ? req.body.month.trim() : '';
+    const lokasiId = typeof req.body?.lokasiId === 'string' && req.body.lokasiId.trim()
+      ? req.body.lokasiId.trim()
+      : 'ALL';
+
+    if (!/^\d{4}-\d{2}$/.test(month)) {
+      return res.status(400).json({ error: 'Format bulan wajib YYYY-MM (contoh: 2026-11).' });
+    }
+
+    const matchFilter: any = {
+      tanggalShift: new RegExp(`^${month}-`),
+      $or: [
+        { fotoIn: { $exists: true, $nin: [null, ''] } },
+        { fotoOut: { $exists: true, $nin: [null, ''] } },
+      ],
+    };
+
+    if (lokasiId !== 'ALL') {
+      const emps = await EmployeeModel.find({ lokasiId }, '_id npp').lean();
+      const refs: string[] = [];
+      for (const e of emps as any[]) {
+        refs.push(e._id.toString());
+        if (e.npp) refs.push(String(e.npp));
+      }
+      matchFilter.employeeId = { $in: refs };
+    }
+
+    const aggStats = await AttendanceModel.aggregate([
+      { $match: matchFilter },
+      {
+        $project: {
+          hasFotoIn: { $cond: [{ $gt: [{ $strLenBytes: { $ifNull: ['$fotoIn', ''] } }, 32] }, 1, 0] },
+          hasFotoOut: { $cond: [{ $gt: [{ $strLenBytes: { $ifNull: ['$fotoOut', ''] } }, 32] }, 1, 0] },
+          bytes: {
+            $add: [
+              { $strLenBytes: { $ifNull: ['$fotoIn', ''] } },
+              { $strLenBytes: { $ifNull: ['$fotoOut', ''] } },
+            ],
+          },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          totalDocs: { $sum: 1 },
+          totalPhotos: { $sum: { $add: ['$hasFotoIn', '$hasFotoOut'] } },
+          totalBytes: { $sum: '$bytes' },
+        },
+      },
+    ]);
+
+    const stats = aggStats[0] || { totalDocs: 0, totalPhotos: 0, totalBytes: 0 };
+    if (stats.totalDocs === 0) {
+      return res.json({
+        success: true,
+        month,
+        modifiedCount: 0,
+        photosRemovedCount: 0,
+        freedBytes: 0,
+        freedMb: 0,
+        message: `Tidak ada foto selfie tersimpan pada periode ${month}.`,
+      });
+    }
+
+    const updateRes = await AttendanceModel.updateMany(matchFilter, {
+      $unset: { fotoIn: '', fotoOut: '' },
+    });
+
+    const freedBytes = Number(stats.totalBytes || 0);
+    const freedMb = Math.round((freedBytes / (1024 * 1024)) * 100) / 100;
+
+    await AuditLogModel.create({
+      waktu: new Date(),
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: 'HC',
+      aksi: 'PURGE_MONTHLY_PHOTOS_HC',
+      objek: 'ATTENDANCE_PHOTOS',
+      objekId: month,
+      nilaiLama: {
+        month,
+        lokasiId,
+        photosRemovedCount: stats.totalPhotos,
+        freedBytes,
+        freedMb,
+      },
+      alasan: `HC ${req.authUser!.nama} membersihkan ${stats.totalPhotos} foto selfie periode ${month} (~${freedMb} MB dibebaskan; data absensi & lembur tetap utuh)`,
+      ipAddress: getClientIp(req),
+    });
+
+    res.json({
+      success: true,
+      month,
+      modifiedCount: updateRes.modifiedCount || stats.totalDocs,
+      photosRemovedCount: stats.totalPhotos,
+      freedBytes,
+      freedMb,
+    });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 

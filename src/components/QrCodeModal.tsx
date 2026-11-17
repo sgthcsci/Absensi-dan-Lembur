@@ -65,7 +65,7 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ location, onClose }) =
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-1.5 text-xs text-sky-600 dark:text-sky-400 font-semibold">
             <ShieldCheck className="w-4 h-4" />
-            <span>QR Presensi Kantor</span>
+            <span>Layar Kios QR Kantor (HC / IT)</span>
           </div>
           <button
             onClick={onClose}
@@ -80,7 +80,7 @@ export const QrCodeModal: React.FC<QrCodeModalProps> = ({ location, onClose }) =
             {location.nama}
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
-            Pindai untuk presensi di lokasi.
+            Tampilkan pada perangkat/layar kios di area kantor untuk dipindai pegawai saat masuk kerja.
           </p>
         </div>
 

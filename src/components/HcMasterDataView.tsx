@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   Attendance,
   AttendanceStatus,
@@ -70,6 +70,10 @@ import {
   Power,
   Sparkles,
   KeyRound,
+  Archive,
+  Database,
+  HardDrive,
+  ImageOff,
 } from 'lucide-react';
 
 interface HcMasterDataViewProps {
@@ -87,7 +91,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
 
   // Sub-tabs
   const [subTab, setSubTab] = useState<
-    'pegawai' | 'tidak_bekerja' | 'jadwal_tim' | 'lokasi' | 'roster' | 'koreksi'
+    'pegawai' | 'tidak_bekerja' | 'jadwal_tim' | 'lokasi' | 'roster' | 'koreksi' | 'arsip_bulanan'
   >('pegawai');
 
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -163,6 +167,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
   const [deleteLocReplacementId, setDeleteLocReplacementId] = useState<string>('');
   const [isDeletingLoc, setIsDeletingLoc] = useState<boolean>(false);
   const [isSavingLocation, setIsSavingLocation] = useState<boolean>(false);
+  const [isRefreshingData, setIsRefreshingData] = useState<boolean>(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [deleteScheduleTarget, setDeleteScheduleTarget] = useState<Schedule | null>(null);
   const [isDeletingSchedule, setIsDeletingSchedule] = useState<boolean>(false);
@@ -270,6 +275,157 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
     (pegawaiPage - 1) * pegawaiPageSize,
     pegawaiPage * pegawaiPageSize
   );
+
+  // =========================================================================
+  // 1B. STATE REKAP BULANAN, ARSIP ZIP + FOTO & PEMBERSIHAN FOTO (KHUSUS HC)
+  // =========================================================================
+  interface HcArchiveMonthRow {
+    month: string;
+    totalAttendances: number;
+    photoCount: number;
+    photoBytes: number;
+    totalSpls: number;
+    approvedSpls: number;
+    approvedHours: number;
+    approvedNominal: number;
+  }
+  interface HcArchiveSummaryData {
+    months: HcArchiveMonthRow[];
+    storage: {
+      dataSizeBytes: number;
+      storageSizeBytes: number;
+      indexSizeBytes: number;
+      totalAllocatedBytes: number;
+      freeTierLimitBytes: number;
+      totalPhotosStored: number;
+      totalPhotoBytesStored: number;
+    };
+  }
+
+  const [archiveMonth, setArchiveMonth] = useState<string>(
+    RosterGenerator.formatDate(new Date()).substring(0, 7)
+  );
+  const [archiveLokasiId, setArchiveLokasiId] = useState<string>('ALL');
+  const [archiveSummary, setArchiveSummary] = useState<HcArchiveSummaryData | null>(null);
+  const [isLoadingArchive, setIsLoadingArchive] = useState<boolean>(false);
+  const [isExportingHcExcel, setIsExportingHcExcel] = useState<boolean>(false);
+  const [isExportingHcZip, setIsExportingHcZip] = useState<boolean>(false);
+  const [purgeConfirmMonth, setPurgeConfirmMonth] = useState<string | null>(null);
+  const [isPurgingPhotos, setIsPurgingPhotos] = useState<boolean>(false);
+
+  const formatBytesLabel = (bytes: number): string => {
+    if (!bytes || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  };
+
+  const formatRupiahId = (val: number): string => {
+    return `Rp ${Math.round(val || 0).toLocaleString('id-ID')}`;
+  };
+
+  const loadArchiveSummary = useCallback(async () => {
+    if (!isHc) return;
+    setIsLoadingArchive(true);
+    try {
+      const res = await ApiClient.getHcArchiveSummary(archiveLokasiId);
+      setArchiveSummary({
+        months: Array.isArray(res?.months) ? res.months : [],
+        storage: res?.storage || {
+          dataSizeBytes: 0,
+          storageSizeBytes: 0,
+          indexSizeBytes: 0,
+          totalAllocatedBytes: 0,
+          freeTierLimitBytes: 512 * 1024 * 1024,
+          totalPhotosStored: 0,
+          totalPhotoBytesStored: 0,
+        },
+      });
+    } catch (err: any) {
+      setMessage({
+        type: 'error',
+        text: err?.message || 'Gagal memuat ringkasan kapasitas arsip bulanan HC.',
+      });
+    } finally {
+      setIsLoadingArchive(false);
+    }
+  }, [isHc, archiveLokasiId]);
+
+  useEffect(() => {
+    if (isHc && subTab === 'arsip_bulanan') {
+      loadArchiveSummary();
+    }
+  }, [isHc, subTab, loadArchiveSummary]);
+
+  const handleExportHcExcel = async (targetMonth: string = archiveMonth) => {
+    if (!isHc || isExportingHcExcel) return;
+    setIsExportingHcExcel(true);
+    setMessage(null);
+    try {
+      await ApiClient.downloadHcRekapExcel(targetMonth, archiveLokasiId);
+      setMessage({
+        type: 'success',
+        text: `Rekap Excel HC (Kehadiran, Jam Lembur & Nominal Uang Lembur) periode ${targetMonth} berhasil diunduh.`,
+      });
+    } catch (err: any) {
+      setMessage({
+        type: 'error',
+        text: err?.message || 'Gagal mengunduh Rekap Excel HC.',
+      });
+    } finally {
+      setIsExportingHcExcel(false);
+    }
+  };
+
+  const handleExportHcZip = async (targetMonth: string = archiveMonth) => {
+    if (!isHc || isExportingHcZip) return;
+    setIsExportingHcZip(true);
+    setMessage(null);
+    try {
+      await ApiClient.downloadHcArchiveZip(targetMonth, archiveLokasiId);
+      setMessage({
+        type: 'success',
+        text: `Paket Arsip Lengkap (.ZIP berisi Excel + Foto Selfie) periode ${targetMonth} berhasil diunduh.`,
+      });
+    } catch (err: any) {
+      setMessage({
+        type: 'error',
+        text: err?.message || 'Gagal mengunduh Paket Arsip ZIP HC.',
+      });
+    } finally {
+      setIsExportingHcZip(false);
+    }
+  };
+
+  const handleConfirmPurgePhotos = async () => {
+    if (!isHc || !purgeConfirmMonth || isPurgingPhotos) return;
+    setIsPurgingPhotos(true);
+    setMessage(null);
+    try {
+      const targetMonth = purgeConfirmMonth;
+      const res = await ApiClient.purgeHcMonthlyPhotos({
+        month: targetMonth,
+        lokasiId: archiveLokasiId,
+      });
+      setPurgeConfirmMonth(null);
+      await loadArchiveSummary();
+      await db.syncWithAtlas();
+      setMessage({
+        type: 'success',
+        text:
+          res?.photosRemovedCount > 0
+            ? `Berhasil membersihkan ${res.photosRemovedCount} foto selfie periode ${targetMonth} (~${res.freedMb} MB dibebaskan). Seluruh data presensi, jam & nominal lembur tetap tersimpan utuh.`
+            : res?.message || `Tidak ada foto selfie tersisa pada periode ${targetMonth}.`,
+      });
+    } catch (err: any) {
+      setMessage({
+        type: 'error',
+        text: err?.message || 'Gagal membersihkan foto periode bulanan.',
+      });
+    } finally {
+      setIsPurgingPhotos(false);
+    }
+  };
 
   // Handler: Unduh Template Excel
   const handleDownloadTemplate = async () => {
@@ -1682,7 +1838,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
           </h2>
         </div>
 
-        {/* Action Buttons: Unduh Template & Import Excel Pegawai */}
+        {/* Action Buttons: Refresh Data, Unduh Template & Import Excel Pegawai */}
         <div className="flex flex-wrap items-center gap-2.5">
           <input
             type="file"
@@ -1691,6 +1847,42 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
             accept=".xlsx"
             className="hidden"
           />
+
+          <button
+            type="button"
+            disabled={isRefreshingData}
+            onClick={async () => {
+              if (isRefreshingData) return;
+              setIsRefreshingData(true);
+              setMessage(null);
+              try {
+                const ok = await db.syncWithAtlas();
+                if (ok) {
+                  setMessage({
+                    type: 'success',
+                    text: 'Data terbaru (pegawai, kehadiran, gaji, jadwal & roster) berhasil dimuat ulang.',
+                  });
+                } else {
+                  setMessage({
+                    type: 'error',
+                    text: 'Gagal memuat ulang data terbaru dari server. Silakan coba kembali.',
+                  });
+                }
+              } catch {
+                setMessage({
+                  type: 'error',
+                  text: 'Terjadi gangguan koneksi saat memuat ulang data terbaru.',
+                });
+              } finally {
+                setIsRefreshingData(false);
+              }
+            }}
+            className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-sky-50 dark:hover:bg-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:text-sky-700 dark:hover:text-sky-300 flex items-center gap-2 transition-colors whitespace-nowrap disabled:opacity-60"
+            title="Muat ulang data terbaru dari database"
+          >
+            <RefreshCw className={`w-4 h-4 text-sky-600 dark:text-sky-400 ${isRefreshingData ? 'animate-spin' : ''}`} />
+            <span>{isRefreshingData ? 'Menyegarkan...' : 'Refresh Data'}</span>
+          </button>
 
           <button
             onClick={handleDownloadTemplate}
@@ -1785,6 +1977,20 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
           <FileClock className="w-4 h-4" />
           <span>Koreksi Absensi Manual</span>
         </button>
+
+        {isHc && (
+          <button
+            onClick={() => setSubTab('arsip_bulanan')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-2 ${
+              subTab === 'arsip_bulanan'
+                ? 'bg-white dark:bg-slate-900 text-emerald-600 dark:text-emerald-400 shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+            }`}
+          >
+            <Archive className="w-4 h-4" />
+            <span>Rekap, Arsip & Bersihkan Foto</span>
+          </button>
+        )}
       </div>
 
       {/* ========================================================================= */}
@@ -3419,6 +3625,365 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
       })()}
 
       {/* ========================================================================= */}
+      {/* SUB-TAB 7 (KHUSUS HC): REKAP BULANAN, ARSIP ZIP + FOTO & BERSIHKAN FOTO  */}
+      {/* ========================================================================= */}
+      {isHc && subTab === 'arsip_bulanan' && (() => {
+        const storage = archiveSummary?.storage;
+        const allocatedBytes = storage?.totalAllocatedBytes || 0;
+        const limitBytes = storage?.freeTierLimitBytes || 512 * 1024 * 1024;
+        const usagePct = Math.min(100, Math.round((allocatedBytes / limitBytes) * 1000) / 10);
+        const monthsList = archiveSummary?.months || [];
+        const selectedRow: HcArchiveMonthRow = monthsList.find((m) => m.month === archiveMonth) || {
+          month: archiveMonth,
+          totalAttendances: 0,
+          photoCount: 0,
+          photoBytes: 0,
+          totalSpls: 0,
+          approvedSpls: 0,
+          approvedHours: 0,
+          approvedNominal: 0,
+        };
+
+        return (
+          <div className="space-y-5">
+            {/* Panel Kapasitas Database & Siklus Arsip Tahunan */}
+            <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Database className="w-4 h-4 text-emerald-600" />
+                    <span>Pemeliharaan Kapasitas Database & Arsip Resmi HC</span>
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Tarik rekap lengkap HC (jam lembur, nominal uang lembur Rp & kehadiran), unduh paket arsip foto (.ZIP), lalu bersihkan file foto selfie bulan lalu agar database tetap ringan bertahun-tahun tanpa kehilangan riwayat angka.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={isLoadingArchive}
+                  onClick={loadArchiveSummary}
+                  className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 text-xs font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-2 whitespace-nowrap disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 text-emerald-600 ${isLoadingArchive ? 'animate-spin' : ''}`} />
+                  <span>{isLoadingArchive ? 'Memeriksa...' : 'Cek Kapasitas Terbaru'}</span>
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                      <HardDrive className="w-3.5 h-3.5 text-sky-600" />
+                      <span>Kapasitas Database Terpakai</span>
+                    </span>
+                    <span className="font-bold text-slate-900 dark:text-white">
+                      {formatBytesLabel(allocatedBytes)} / 512 MB ({usagePct}%)
+                    </span>
+                  </div>
+                  <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
+                    <div
+                      className={`h-full rounded-full transition-all ${
+                        usagePct >= 80
+                          ? 'bg-rose-500'
+                          : usagePct >= 50
+                          ? 'bg-amber-500'
+                          : 'bg-emerald-500'
+                      }`}
+                      style={{ width: `${Math.max(2, usagePct)}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Data BSON: {formatBytesLabel(storage?.dataSizeBytes || 0)} · Index: {formatBytesLabel(storage?.indexSizeBytes || 0)}
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 flex flex-col justify-between">
+                  <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    Total Foto Selfie Tersimpan di Database
+                  </span>
+                  <div className="mt-1 flex items-baseline justify-between">
+                    <span className="text-lg font-extrabold text-slate-900 dark:text-white">
+                      {(storage?.totalPhotosStored || 0).toLocaleString('id-ID')} Foto
+                    </span>
+                    <span className="text-xs font-bold text-amber-600 dark:text-amber-400">
+                      ~{formatBytesLabel(storage?.totalPhotoBytesStored || 0)}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                    Foto selfie mendominasi &gt;95% ukuran penyimpanan.
+                  </p>
+                </div>
+
+                <div className="p-4 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/60 flex flex-col justify-between">
+                  <span className="text-xs font-bold text-emerald-800 dark:text-emerald-300 flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>Jaminan Keamanan Data Tahunan</span>
+                  </span>
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-300/90 mt-1 leading-relaxed">
+                    Tombol bersihkan foto <strong>hanya menghapus lampiran gambar selfie</strong>. Tanggal, jam masuk/pulang, status hadir, jam lembur & nominal Rp tetap tersimpan permanen untuk rekap akhir tahun.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            {/* Panel Tarik Rekap & Aksi Periode Terpilih */}
+            <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 flex-1 max-w-xl">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                      Pilih Periode Bulan Rekap & Arsip
+                    </label>
+                    <input
+                      type="month"
+                      value={archiveMonth}
+                      onChange={(e) => setArchiveMonth(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-900 dark:text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                      Cakupan Lokasi Kerja
+                    </label>
+                    <select
+                      value={archiveLokasiId}
+                      onChange={(e) => setArchiveLokasiId(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-semibold text-slate-900 dark:text-white"
+                    >
+                      <option value="ALL">Semua Lokasi Kantor ({locations.length})</option>
+                      {locations.map((loc) => (
+                        <option key={loc.id} value={loc.id}>
+                          {loc.nama}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isExportingHcExcel}
+                    onClick={() => handleExportHcExcel(archiveMonth)}
+                    className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:scale-95 text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-60"
+                  >
+                    <FileSpreadsheet className="w-4 h-4" />
+                    <span>
+                      {isExportingHcExcel
+                        ? 'Menyiapkan Excel...'
+                        : 'Tarik Rekap Excel HC (Jam & Nominal)'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isExportingHcZip}
+                    onClick={() => handleExportHcZip(archiveMonth)}
+                    className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 active:scale-95 text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-60"
+                  >
+                    <Archive className="w-4 h-4" />
+                    <span>
+                      {isExportingHcZip
+                        ? 'Mengemas ZIP + Foto...'
+                        : 'Unduh Paket Arsip (.ZIP + Foto)'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={selectedRow.photoCount === 0 || isPurgingPhotos}
+                    onClick={() => setPurgeConfirmMonth(archiveMonth)}
+                    className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 active:scale-95 text-white text-xs font-bold flex items-center gap-2 shadow-sm transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+                    title={
+                      selectedRow.photoCount === 0
+                        ? 'Tidak ada foto tersimpan di periode ini'
+                        : 'Bersihkan foto selfie periode ini setelah paket arsip diunduh'
+                    }
+                  >
+                    <ImageOff className="w-4 h-4" />
+                    <span>Bersihkan Foto Bulan Ini</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Ringkasan Angka Bulan Terpilih */}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-2">
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    Total Presensi ({archiveMonth})
+                  </div>
+                  <div className="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">
+                    {selectedRow.totalAttendances.toLocaleString('id-ID')} Data
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    Jam Lembur Disetujui
+                  </div>
+                  <div className="text-lg font-extrabold text-sky-700 dark:text-sky-400 mt-0.5">
+                    {selectedRow.approvedHours.toLocaleString('id-ID')} Jam
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    {selectedRow.approvedSpls} dari {selectedRow.totalSpls} SPL
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/60 dark:bg-emerald-950/30">
+                  <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    Nominal Uang Lembur (Khusus HC)
+                  </div>
+                  <div className="text-lg font-extrabold text-emerald-700 dark:text-emerald-300 mt-0.5">
+                    {formatRupiahId(selectedRow.approvedNominal)}
+                  </div>
+                </div>
+
+                <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40">
+                  <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    Foto Selfie Tersimpan
+                  </div>
+                  <div className="text-lg font-extrabold text-slate-900 dark:text-white mt-0.5">
+                    {selectedRow.photoCount.toLocaleString('id-ID')} File
+                  </div>
+                  <div className="text-[11px] text-amber-600 dark:text-amber-400 font-semibold">
+                    {selectedRow.photoCount > 0
+                      ? `Ukuran ~${formatBytesLabel(selectedRow.photoBytes)}`
+                      : 'Sudah Dibersihkan (Ringan)'}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Tabel Riwayat Arsip Multi-Bulan / Multi-Tahun */}
+            <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+              <div className="flex items-center justify-between">
+                <h4 className="text-xs font-bold uppercase tracking-wider text-slate-700 dark:text-slate-300">
+                  Riwayat Data Per Bulan & Status Pembersihan Foto
+                </h4>
+                <span className="text-[11px] text-slate-500">
+                  {monthsList.length} Periode Tercatat
+                </span>
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-[11px] uppercase text-slate-500">
+                      <th className="py-2.5 pr-3">Periode</th>
+                      <th className="py-2.5 px-3 text-center">Presensi</th>
+                      <th className="py-2.5 px-3 text-center">SPL Disetujui</th>
+                      <th className="py-2.5 px-3 text-center">Jam Lembur</th>
+                      <th className="py-2.5 px-3 text-right">Nominal Lembur (Rp)</th>
+                      <th className="py-2.5 px-3 text-center">Foto Selfie</th>
+                      <th className="py-2.5 px-3 text-center">Status Penyimpanan</th>
+                      <th className="py-2.5 pl-3 text-right">Aksi Cepat HC</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                    {monthsList.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="py-8 text-center text-slate-400">
+                          {isLoadingArchive
+                            ? 'Memuat ringkasan arsip bulanan...'
+                            : 'Belum ada catatan presensi atau lembur pada lokasi yang dipilih.'}
+                        </td>
+                      </tr>
+                    ) : (
+                      monthsList.map((row) => (
+                        <tr
+                          key={row.month}
+                          className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors ${
+                            row.month === archiveMonth ? 'bg-emerald-50/40 dark:bg-emerald-950/20' : ''
+                          }`}
+                        >
+                          <td className="py-3 pr-3 font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                            {row.month}
+                          </td>
+                          <td className="py-3 px-3 text-center font-semibold text-slate-700 dark:text-slate-300">
+                            {row.totalAttendances}
+                          </td>
+                          <td className="py-3 px-3 text-center text-slate-600 dark:text-slate-300">
+                            {row.approvedSpls} / {row.totalSpls}
+                          </td>
+                          <td className="py-3 px-3 text-center font-bold text-sky-700 dark:text-sky-400">
+                            {row.approvedHours} Jam
+                          </td>
+                          <td className="py-3 px-3 text-right font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                            {formatRupiahId(row.approvedNominal)}
+                          </td>
+                          <td className="py-3 px-3 text-center whitespace-nowrap">
+                            {row.photoCount > 0 ? (
+                              <span className="font-semibold text-amber-700 dark:text-amber-400">
+                                {row.photoCount} file ({formatBytesLabel(row.photoBytes)})
+                              </span>
+                            ) : (
+                              <span className="text-slate-400">0 file</span>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 text-center whitespace-nowrap">
+                            {row.photoCount > 0 ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+                                Foto Tersimpan
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300">
+                                Foto Bersih · Ringan
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 pl-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setArchiveMonth(row.month);
+                                  handleExportHcExcel(row.month);
+                                }}
+                                disabled={isExportingHcExcel}
+                                className="px-2.5 py-1 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 font-bold text-[11px]"
+                                title="Tarik Rekap Excel HC bulan ini"
+                              >
+                                Excel
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setArchiveMonth(row.month);
+                                  handleExportHcZip(row.month);
+                                }}
+                                disabled={isExportingHcZip}
+                                className="px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/40 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 font-bold text-[11px]"
+                                title="Unduh Paket Arsip ZIP + Foto bulan ini"
+                              >
+                                ZIP + Foto
+                              </button>
+                              {row.photoCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setArchiveMonth(row.month);
+                                    setPurgeConfirmMonth(row.month);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-700 dark:text-rose-300 font-bold text-[11px]"
+                                  title="Bersihkan foto selfie bulan ini"
+                                >
+                                  Bersihkan Foto
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ========================================================================= */}
       {/* MODAL 1: EDIT PEGAWAI & GAJI MELEKAT                                      */}
       {/* ========================================================================= */}
       {editingEmployee && (
@@ -3496,7 +4061,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                       setEditingEmployee({
                         ...editingEmployee,
                         kategori: e.target.value as EmployeeCategory,
-                        berhakLembur: e.target.value === 'PTT_PROJECT',
+                        berhakLembur: true,
                       })
                     }
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
@@ -3876,7 +4441,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
               )}
 
               {/* Hak Lembur Checkbox */}
-              <div className="p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
                 <span className="font-semibold text-slate-900 dark:text-white">
                   Berhak Kompensasi Lembur
                 </span>
@@ -3884,7 +4449,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                   type="checkbox"
                   checked={editingEmployee.berhakLembur}
                   onChange={(e) => setEditingEmployee({ ...editingEmployee, berhakLembur: e.target.checked })}
-                  className="w-5 h-5 accent-purple-600 rounded cursor-pointer"
+                  className="w-5 h-5 accent-purple-600 rounded cursor-pointer shrink-0"
                 />
               </div>
 
@@ -4080,7 +4645,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                     onChange={(e) => {
                       const kat = e.target.value as EmployeeCategory;
                       setNewEmpKategori(kat);
-                      setNewEmpBerhakLembur(kat === 'PTT_PROJECT');
+                      setNewEmpBerhakLembur(true);
                     }}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
                   >
@@ -4389,6 +4954,19 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                   </div>
                 </div>
               )}
+
+              {/* Hak Lembur Checkbox */}
+              <div className="p-3 bg-slate-50 dark:bg-slate-800/50 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+                <span className="font-semibold text-slate-900 dark:text-white">
+                  Berhak Kompensasi Lembur
+                </span>
+                <input
+                  type="checkbox"
+                  checked={newEmpBerhakLembur}
+                  onChange={(e) => setNewEmpBerhakLembur(e.target.checked)}
+                  className="w-5 h-5 accent-purple-600 rounded cursor-pointer shrink-0"
+                />
+              </div>
 
               {/* Info Akun Login & Password Default */}
               <div className="p-3 bg-sky-50/70 dark:bg-sky-950/30 rounded-2xl border border-sky-200 dark:border-sky-800/60 flex items-center gap-2 text-[11px] text-sky-900 dark:text-sky-200">
@@ -5984,6 +6562,72 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL KONFIRMASI BERSIHKAN FOTO BULANAN (KHUSUS HC)                       */}
+      {/* ========================================================================= */}
+      {isHc && purgeConfirmMonth && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2.5 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  Bersihkan Foto Selfie Periode {purgeConfirmMonth}?
+                </h3>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Pastikan Anda sudah mengunduh <strong>Paket Arsip Lengkap (.ZIP + Foto)</strong> periode{' '}
+                  <strong>{purgeConfirmMonth}</strong> sebelum melanjutkan.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200 space-y-1.5">
+              <p className="font-bold">Yang akan dihapus vs tetap aman:</p>
+              <ul className="list-disc pl-4 space-y-1 text-[11px]">
+                <li>
+                  <strong>Dihapus permanen dari DB:</strong> Lampiran foto selfie masuk & pulang periode{' '}
+                  <strong>{purgeConfirmMonth}</strong> untuk membebaskan kapasitas penyimpanan.
+                </li>
+                <li>
+                  <strong>Tetap tersimpan utuh:</strong> Riwayat tanggal presensi, jam masuk/pulang, status hadir/terlambat/cuti, total jam lembur, dan nominal uang lembur (Rp) untuk keperluan laporan tahunan.
+                </li>
+              </ul>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                disabled={isPurgingPhotos}
+                onClick={() => setPurgeConfirmMonth(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isPurgingPhotos || isExportingHcZip}
+                onClick={() => handleExportHcZip(purgeConfirmMonth)}
+                className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isExportingHcZip ? 'Mengemas ZIP...' : 'Unduh ZIP Dulu'}</span>
+              </button>
+              <button
+                type="button"
+                disabled={isPurgingPhotos}
+                onClick={handleConfirmPurgePhotos}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-60"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isPurgingPhotos ? 'Membersihkan...' : 'Ya, Bersihkan Foto'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

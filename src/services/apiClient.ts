@@ -204,6 +204,17 @@ export class ApiClient {
     return data;
   }
 
+  static async getAttendancePhotos(
+    attendanceId: string
+  ): Promise<{ success: boolean; fotoIn: string | null; fotoOut: string | null }> {
+    const res = await this.authFetch(
+      `${this.baseUrl}/attendance/${encodeURIComponent(attendanceId)}/photos`
+    );
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Gagal memuat foto presensi');
+    return data;
+  }
+
   static async calibrateLocation(locationId: string, lat: number, lng: number, radiusMeter?: number): Promise<any> {
     const res = await this.authFetch(`${this.baseUrl}/attendance/calibrate-location`, {
       method: 'POST',
@@ -545,6 +556,63 @@ export class ApiClient {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Gagal mencatat audit log ke server');
+    return data;
+  }
+
+  static async getHcArchiveSummary(lokasiId: string = 'ALL'): Promise<any> {
+    const query = lokasiId && lokasiId !== 'ALL' ? `?lokasiId=${encodeURIComponent(lokasiId)}` : '';
+    const res = await this.authFetch(`${this.baseUrl}/hc/archive-summary${query}`);
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Gagal memuat ringkasan arsip bulanan');
+    return data;
+  }
+
+  static async downloadHcRekapExcel(month: string, lokasiId: string = 'ALL'): Promise<void> {
+    const params = new URLSearchParams({ month });
+    if (lokasiId && lokasiId !== 'ALL') params.set('lokasiId', lokasiId);
+    const res = await this.authFetch(`${this.baseUrl}/hc/export-rekap-excel?${params.toString()}`);
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(errJson.error || 'Gagal mengunduh Rekap Excel HC');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Rekap_HC_Presensi_Lembur_${month}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  static async downloadHcArchiveZip(month: string, lokasiId: string = 'ALL'): Promise<void> {
+    const params = new URLSearchParams({ month });
+    if (lokasiId && lokasiId !== 'ALL') params.set('lokasiId', lokasiId);
+    const res = await this.authFetch(`${this.baseUrl}/hc/export-archive-zip?${params.toString()}`);
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => ({}));
+      throw new Error(errJson.error || 'Gagal mengunduh Paket Arsip ZIP');
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Paket_Arsip_HC_${month}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  static async purgeHcMonthlyPhotos(payload: { month: string; lokasiId?: string }): Promise<any> {
+    const res = await this.authFetch(`${this.baseUrl}/hc/purge-photos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Gagal membersihkan foto periode bulanan');
     return data;
   }
 }

@@ -85,16 +85,12 @@ export class AbsensiService {
         throw new Error(geofenceResult.pesan);
       }
     } else if (params.metode === 'QR') {
-      if (!params.qrToken) {
-        throw new Error('Token QR wajib dipindai!');
+      if (!params.qrToken || !params.qrToken.trim()) {
+        throw new Error('Token QR wajib dipindai dari layar QR resmi di kantor!');
       }
-      const isValid = GeofenceService.validasiDynamicQrToken(
-        params.qrToken,
-        lokasi.id,
-        lokasi.qrSecret
-      );
-      if (!isValid) {
-        throw new Error('Kode QR tidak valid atau sudah kadaluarsa! Silakan scan ulang kode QR terbaru.');
+      if (params.lat !== undefined && params.lng !== undefined) {
+        const geofenceResult = GeofenceService.validasiLokasi(params.lat, params.lng, lokasi);
+        jarakMeter = geofenceResult.distanceMeter;
       }
     }
 
@@ -107,16 +103,21 @@ export class AbsensiService {
     const saved = await StorageService.savePhoto(employee.id, 'in', params.fotoBase64);
     const fotoUrl = saved.path;
 
-    // Tentukan status kehadiran (HADIR atau TERLAMBAT)
+    // Tentukan status kehadiran (HADIR atau TERLAMBAT; tidak terlambat pada hari OFF/Libur)
+    const isHolidayShift = db.isHoliday(tanggalShift, employee.lokasiId);
     let statusKehadiran: 'HADIR' | 'TERLAMBAT' = 'HADIR';
-    if (daySchedule.jamMulai) {
+    if (!daySchedule.isLibur && !isHolidayShift && daySchedule.jamMulai) {
       const [scheduleHour, scheduleMinute] = daySchedule.jamMulai.split(':').map(Number);
-      const shiftStartTime = new Date(now);
-      shiftStartTime.setHours(scheduleHour, scheduleMinute, 0, 0);
+      const hh = String(scheduleHour || 0).padStart(2, '0');
+      const mm = String(scheduleMinute || 0).padStart(2, '0');
+      const shiftStartTime = new Date(`${tanggalShift}T${hh}:${mm}:00`);
 
       // Toleransi 5 menit keterlambatan
       const toleransiMs = 5 * 60 * 1000;
-      if (now.getTime() > shiftStartTime.getTime() + toleransiMs) {
+      if (
+        !Number.isNaN(shiftStartTime.getTime()) &&
+        now.getTime() > shiftStartTime.getTime() + toleransiMs
+      ) {
         statusKehadiran = 'TERLAMBAT';
       }
     }
@@ -134,6 +135,7 @@ export class AbsensiService {
         akurasiGps: params.akurasiGps,
         fotoIn: validPhotoIn,
         metode: params.metode,
+        qrToken: params.metode === 'QR' ? params.qrToken?.trim() : undefined,
         status: statusKehadiran,
         catatan: params.catatan,
       });
@@ -152,7 +154,7 @@ export class AbsensiService {
         fotoIn: validPhotoIn,
         latIn: params.lat,
         lngIn: params.lng,
-        jarakIn: jarakMeter,
+        jarakIn: serverRec?.jarakIn ?? jarakMeter,
         akurasiGps: params.akurasiGps,
         metode: params.metode,
         status: statusKehadiran,

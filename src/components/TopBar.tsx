@@ -20,6 +20,8 @@ import {
   Layers,
   ChevronRight,
   KeyRound,
+  RefreshCw,
+  Check,
 } from 'lucide-react';
 
 interface TopBarProps {
@@ -44,6 +46,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   const lokasi = db.getLocationById(currentUser.lokasiId);
   const team = currentUser.teamId ? db.getTeamById(currentUser.teamId) : undefined;
   const [isProfileOpen, setIsProfileOpen] = useState<boolean>(false);
+  const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
+  const [refreshJustDone, setRefreshJustDone] = useState<boolean>(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   // Close dropdown on outside click
@@ -175,12 +179,49 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           </div>
 
-          {/* Quick QR Office Modal button */}
-          {lokasi && onOpenQrModal && (
+          {/* Refresh Data Terbaru — Khusus HC */}
+          {currentUser.roles.includes('HC') && (
+            <button
+              type="button"
+              disabled={isRefreshing}
+              onClick={async () => {
+                if (isRefreshing) return;
+                setIsRefreshing(true);
+                setRefreshJustDone(false);
+                try {
+                  const ok = await db.syncWithAtlas();
+                  if (ok) {
+                    setRefreshJustDone(true);
+                    setTimeout(() => setRefreshJustDone(false), 2000);
+                  }
+                } finally {
+                  setIsRefreshing(false);
+                }
+              }}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-60 ${
+                refreshJustDone
+                  ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-slate-50 hover:bg-sky-50 dark:bg-slate-800 dark:hover:bg-slate-700 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-sky-600 dark:hover:text-sky-400'
+              }`}
+              title="Refresh data terbaru dari database (Khusus HC)"
+            >
+              {refreshJustDone ? (
+                <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-sky-600 dark:text-sky-400' : ''}`} />
+              )}
+              <span className="hidden sm:inline">
+                {isRefreshing ? 'Menyegarkan...' : refreshJustDone ? 'Tersinkron' : 'Refresh Data'}
+              </span>
+            </button>
+          )}
+
+          {/* Quick QR Office Modal button — Khusus HC & IT (Admin/Operator Kios Kantor) */}
+          {lokasi && onOpenQrModal && currentUser.roles.some((r) => ['HC', 'IT'].includes(r)) && (
             <button
               onClick={() => onOpenQrModal(lokasi)}
               className="p-2 rounded-xl bg-slate-50 hover:bg-sky-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 hover:text-sky-600 dark:hover:text-sky-400 border border-slate-200 dark:border-slate-700 transition-colors"
-              title="Tampilkan QR Presensi Kantor"
+              title="Tampilkan Layar QR Kios Kantor (Khusus HC/IT)"
             >
               <QrCode className="w-4 h-4" />
             </button>

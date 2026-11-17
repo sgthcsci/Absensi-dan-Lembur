@@ -143,6 +143,7 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
     metode?: string;
     jarakIn?: number;
     focus?: 'IN' | 'OUT';
+    loading?: boolean;
   } | null>(null);
 
   // Monitor Lembur (L1 - L4) State
@@ -180,6 +181,57 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
   const rosters = db.getRosters();
   const schedules = db.getSchedules();
   const teams = db.getTeams();
+  const holidays = db.getHolidays();
+
+  const openAttendancePhotoPreview = async (params: {
+    attId?: string;
+    nama: string;
+    npp: string;
+    tanggal: string;
+    fotoInUrl?: string;
+    fotoOutUrl?: string;
+    hasFotoIn?: boolean;
+    hasFotoOut?: boolean;
+    jamMasuk?: string;
+    jamPulang?: string;
+    metode?: string;
+    jarakIn?: number;
+    focus?: 'IN' | 'OUT';
+  }) => {
+    const needsFetch = Boolean(
+      params.attId &&
+        ((params.hasFotoIn && !params.fotoInUrl) || (params.hasFotoOut && !params.fotoOutUrl))
+    );
+    setPreviewPhoto({
+      nama: params.nama,
+      npp: params.npp,
+      tanggal: params.tanggal,
+      fotoInUrl: params.fotoInUrl,
+      fotoOutUrl: params.fotoOutUrl,
+      jamMasuk: params.jamMasuk,
+      jamPulang: params.jamPulang,
+      metode: params.metode,
+      jarakIn: params.jarakIn,
+      focus: params.focus,
+      loading: needsFetch,
+    });
+    if (needsFetch && params.attId) {
+      try {
+        const res = await ApiClient.getAttendancePhotos(params.attId);
+        setPreviewPhoto((prev) => {
+          if (!prev || prev.npp !== params.npp || prev.tanggal !== params.tanggal) return prev;
+          return {
+            ...prev,
+            fotoInUrl: res.fotoIn || prev.fotoInUrl,
+            fotoOutUrl: res.fotoOut || prev.fotoOutUrl,
+            loading: false,
+          };
+        });
+      } catch {
+        setPreviewPhoto((prev) => (prev ? { ...prev, loading: false } : prev));
+      }
+    }
+  };
 
   // Hierarchical scoping: Koordinator, Kabid, Kabid Dukbis, Kacab only see subordinates below them
   const scopedEmployees = useMemo(() => {
@@ -275,7 +327,8 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
       override,
       empSchedule
     );
-    return !dayShift.isLibur && dayShift.shift !== 'OFF';
+    const isHol = db.isHoliday(dateStr, emp.lokasiId);
+    return !dayShift.isLibur && dayShift.shift !== 'OFF' && !isHol;
   };
 
   // ==========================================
@@ -838,7 +891,8 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
         roster,
         empScheduleObj
       );
-      const effectiveShift = roster?.shift || dayShiftInfo.shift || 'OFF';
+      const isHol = db.isHoliday(dateStr, emp.lokasiId);
+      const effectiveShift = roster ? roster.shift : isHol ? 'OFF' : dayShiftInfo.shift || 'OFF';
       const effectiveJamMulai = roster?.jamMulai || dayShiftInfo.jamMulai;
       const rowStatus = resolveDayStatus(att, effectiveShift);
 
@@ -858,8 +912,11 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
         clockIn: clockInStr,
         clockOut: clockOutStr,
         hasClockIn: Boolean(att?.clockInAt),
+        attId: att?.id,
         fotoIn: att?.fotoIn,
         fotoOut: att?.fotoOut,
+        hasFotoIn: Boolean(att?.fotoIn || att?.hasFotoIn),
+        hasFotoOut: Boolean(att?.fotoOut || att?.hasFotoOut),
         metode: att?.metode,
         jarakIn: att?.jarakIn,
         jamLembur: spl?.hasil?.jamDibayar || 0,
@@ -875,7 +932,7 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
       dateRecords,
       telatCount,
     };
-  }, [drillDownEmployee, attendances, spls, rosters, teams, activeTab, selectedDate, selectedMonth, selectedYear]);
+  }, [drillDownEmployee, attendances, spls, rosters, teams, schedules, holidays, activeTab, selectedDate, selectedMonth, selectedYear]);
 
   // ==========================================
   // MONITOR KEHADIRAN (HARIAN UNTUK L1 - L4)
@@ -885,16 +942,25 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
       const att = attendances.find(
         (a) => a.employeeId === emp.id && a.tanggalShift === selectedDate
       );
-      const roster = rosters.find(
-        (r) => r.employeeId === emp.id && r.tanggal === selectedDate
-      );
+      const roster = rosterOverrideMap.get(`${emp.id}|${selectedDate}`);
       const locName = locations.find((l) => l.id === emp.lokasiId)?.nama || '-';
-      const teamName = teams.find((t) => t.id === emp.teamId)?.nama || '-';
-      const scheduleName =
-        schedules.find((s) => s.id === emp.tipeJadwalId || s.kode === emp.tipeJadwalId)?.nama ||
-        emp.tipeJadwalId;
+      const empTeam = emp.teamId ? teamById.get(emp.teamId) : undefined;
+      const teamName = empTeam?.nama || '-';
+      const schKey = empTeam?.jadwalId || emp.tipeJadwalId;
+      const empSchedule = schKey ? scheduleByKey.get(schKey) : undefined;
+      const scheduleName = empSchedule?.nama || emp.tipeJadwalId;
 
-      const shiftCode = roster?.shift || 'OFF';
+      const dayShift = RosterGenerator.hitungShiftHarian(
+        selectedDate,
+        emp.tipeJadwalId,
+        empTeam,
+        roster,
+        empSchedule
+      );
+      const isHol = db.isHoliday(selectedDate, emp.lokasiId);
+      const shiftCode = roster ? roster.shift : isHol ? 'OFF' : dayShift.shift;
+      const jamMulai = roster?.jamMulai || dayShift.jamMulai;
+      const jamSelesai = roster?.jamSelesai || dayShift.jamSelesai;
       const derivedStatus = resolveDayStatus(att, shiftCode);
 
       return {
@@ -904,8 +970,10 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
         scheduleName,
         shiftCode,
         shiftJam:
-          roster?.jamMulai && roster?.jamSelesai
-            ? `${roster.jamMulai} - ${roster.jamSelesai}`
+          jamMulai && jamSelesai && shiftCode !== 'OFF'
+            ? `${jamMulai} - ${jamSelesai}`
+            : isHol && !roster
+            ? 'Libur Nasional'
             : shiftCode === 'OFF'
             ? 'Jadwal Off'
             : '-',
@@ -913,7 +981,7 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
         attendance: att,
       };
     });
-  }, [filteredEmployees, attendances, rosters, locations, teams, schedules, selectedDate]);
+  }, [filteredEmployees, attendances, rosterOverrideMap, locations, teamById, scheduleByKey, holidays, selectedDate]);
 
   const attendanceMonitorStats = useMemo(() => {
     const total = attendanceMonitorRows.length;
@@ -2164,12 +2232,15 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
 
                       const openPhotoModal = (focus: 'IN' | 'OUT') => {
                         if (!att) return;
-                        setPreviewPhoto({
+                        void openAttendancePhotoPreview({
+                          attId: att.id,
                           nama: row.employee.nama,
                           npp: row.employee.npp,
                           tanggal: selectedDate,
                           fotoInUrl: att.fotoIn,
                           fotoOutUrl: att.fotoOut,
+                          hasFotoIn: Boolean(att.fotoIn || att.hasFotoIn),
+                          hasFotoOut: Boolean(att.fotoOut || att.hasFotoOut),
                           jamMasuk: jamMasukStr !== '-' ? jamMasukStr : undefined,
                           jamPulang: jamPulangStr,
                           metode: att.metode || 'GPS',
@@ -2269,6 +2340,15 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                                         Masuk
                                       </span>
                                     </button>
+                                  ) : att.hasFotoIn ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openPhotoModal('IN')}
+                                      className="px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                                      title="Klik untuk memuat foto absen masuk dari server"
+                                    >
+                                      Lihat Masuk
+                                    </button>
                                   ) : (
                                     <span className="text-[10px] text-slate-400 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
                                       Masuk: Tanpa foto
@@ -2290,6 +2370,15 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                                       <span className="text-[9px] font-semibold text-sky-700 dark:text-sky-400">
                                         Pulang
                                       </span>
+                                    </button>
+                                  ) : att.hasFotoOut ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openPhotoModal('OUT')}
+                                      className="px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/40 dark:hover:bg-sky-950/60 border border-sky-200 dark:border-sky-800 text-[10px] font-semibold text-sky-700 dark:text-sky-300"
+                                      title="Klik untuk memuat foto absen pulang dari server"
+                                    >
+                                      Lihat Pulang
                                     </button>
                                   ) : att.clockOutAt ? (
                                     <span className="text-[10px] text-slate-400 px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
@@ -2740,6 +2829,10 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                     alt="Foto Absen Masuk"
                     className="w-full h-56 object-cover rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800"
                   />
+                ) : previewPhoto.loading ? (
+                  <div className="h-56 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400">
+                    Memuat foto masuk...
+                  </div>
                 ) : (
                   <div className="h-56 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400">
                     Tidak ada foto masuk
@@ -2776,6 +2869,10 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                     alt="Foto Absen Pulang"
                     className="w-full h-56 object-cover rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800"
                   />
+                ) : previewPhoto.loading ? (
+                  <div className="h-56 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400">
+                    Memuat foto pulang...
+                  </div>
                 ) : (
                   <div className="h-56 rounded-xl border border-dashed border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400">
                     Belum ada foto pulang
@@ -2991,12 +3088,15 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                             : 'Tidak Hadir';
 
                         const openRowPhoto = (focus: 'IN' | 'OUT') => {
-                          setPreviewPhoto({
+                          void openAttendancePhotoPreview({
+                            attId: r.attId,
                             nama: drillDownDetails.emp.nama,
                             npp: drillDownDetails.emp.npp,
                             tanggal: r.dateStr,
                             fotoInUrl: r.fotoIn,
                             fotoOutUrl: r.fotoOut,
+                            hasFotoIn: r.hasFotoIn,
+                            hasFotoOut: r.hasFotoOut,
                             jamMasuk: r.clockIn !== '-' ? r.clockIn : undefined,
                             jamPulang:
                               r.clockOut !== '-' && r.clockOut !== 'Belum Pulang'
@@ -3068,9 +3168,9 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                               )}
                             </td>
                             <td className="py-2.5 px-3">
-                              {r.fotoIn || r.fotoOut ? (
+                              {r.fotoIn || r.fotoOut || r.hasFotoIn || r.hasFotoOut ? (
                                 <div className="flex items-center gap-2">
-                                  {r.fotoIn && (
+                                  {r.fotoIn ? (
                                     <button
                                       type="button"
                                       onClick={() => openRowPhoto('IN')}
@@ -3086,8 +3186,17 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                                         Masuk
                                       </span>
                                     </button>
-                                  )}
-                                  {r.fotoOut && (
+                                  ) : r.hasFotoIn ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openRowPhoto('IN')}
+                                      className="px-2 py-1 rounded-lg bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300"
+                                      title="Klik untuk memuat foto absen masuk dari server"
+                                    >
+                                      Lihat Masuk
+                                    </button>
+                                  ) : null}
+                                  {r.fotoOut ? (
                                     <button
                                       type="button"
                                       onClick={() => openRowPhoto('OUT')}
@@ -3103,7 +3212,16 @@ export const ManajemenMonitoringView: React.FC<ManajemenMonitoringViewProps> = (
                                         Pulang
                                       </span>
                                     </button>
-                                  )}
+                                  ) : r.hasFotoOut ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => openRowPhoto('OUT')}
+                                      className="px-2 py-1 rounded-lg bg-sky-50 hover:bg-sky-100 dark:bg-sky-950/40 dark:hover:bg-sky-950/60 border border-sky-200 dark:border-sky-800 text-[10px] font-semibold text-sky-700 dark:text-sky-300"
+                                      title="Klik untuk memuat foto absen pulang dari server"
+                                    >
+                                      Lihat Pulang
+                                    </button>
+                                  ) : null}
                                 </div>
                               ) : (
                                 <span className="text-slate-400">-</span>

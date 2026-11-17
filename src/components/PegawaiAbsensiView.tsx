@@ -7,7 +7,6 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Attendance,
   Employee,
-  Location,
   OvertimeHourlyItem,
   OvertimeRequest,
   OvertimeType,
@@ -42,12 +41,10 @@ import {
 
 interface PegawaiAbsensiViewProps {
   currentUser: Employee;
-  onOpenQrModal: (location: Location) => void;
 }
 
 export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
   currentUser,
-  onOpenQrModal,
 }) => {
   const lokasi = db.getLocationById(currentUser.lokasiId) || db.getLocations()[0];
   const schedule = db.getScheduleById(currentUser.tipeJadwalId);
@@ -80,9 +77,10 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
   const [detailError, setDetailError] = useState<string | null>(null);
   const [isSavingDetails, setIsSavingDetails] = useState<boolean>(false);
 
-  // Modal Konfirmasi Lembur Otomatis saat Absen Pulang (Step ASK -> FILL_ITEMS)
+  // Modal Konfirmasi Lembur Otomatis / Lembur Hari OFF saat Absen Pulang (Step ASK -> FILL_ITEMS)
   const [clockOutOvertimeModal, setClockOutOvertimeModal] = useState<{
     step: 'ASK' | 'FILL_ITEMS';
+    mode: 'SHIFT_AUTO' | 'LIBUR_OFF';
     tanggal: string;
     jamMulai: string;
     jamSelesai: string;
@@ -123,7 +121,23 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
           shiftOverride,
           effectiveSchedule
         );
+  const isHolidayToday = db.isHoliday(tanggalShift, currentUser.lokasiId);
+  const isOffOrHolidayShift = activeShiftRoster.isLibur || isHolidayToday;
+  const isTodayOffOrHoliday = todayRoster.isLibur || db.isHoliday(todayStr, currentUser.lokasiId);
   const attendanceToday = db.getAttendanceByEmployeeAndDate(currentUser.id, tanggalShift);
+
+  // Evaluasi jadwal & jenis tarif lembur untuk tanggal yang dipilih pada Form SPL Manual
+  const splOverride = db.getRoster(currentUser.id, splTanggal);
+  const splDayRoster = RosterGenerator.hitungShiftHarian(
+    splTanggal,
+    currentUser.tipeJadwalId,
+    team,
+    splOverride,
+    effectiveSchedule
+  );
+  const splIsHoliday = db.isHoliday(splTanggal, currentUser.lokasiId);
+  const splIsOffOrHoliday = splDayRoster.isLibur || splIsHoliday;
+  const splPolaHari = effectiveSchedule?.hariKerjaPerMinggu === 6 ? '6 Hari Kerja' : '5 Hari Kerja';
 
   // 7-day schedule
   const next7Days = RosterGenerator.generateRosterRange(
@@ -283,11 +297,19 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
       return;
     }
 
-    // 3. Validasi Radius Geofence
+    // 3. Validasi Radius Geofence atau Token QR Kantor
+    if (showQrInput && !qrTokenInput.trim()) {
+      setMessage({
+        type: 'error',
+        text: 'Masukkan atau pindai Token QR resmi yang tampil pada layar kios kantor terlebih dahulu!',
+      });
+      return;
+    }
+
     if (!showQrInput && !isInsideRadius) {
       setMessage({
         type: 'error',
-        text: 'Presensi Masuk DITOLAK: Posisi Anda berada di luar area kantor yang ditentukan. Pastikan GPS aktif atau gunakan kode QR lokasi.',
+        text: 'Presensi Masuk DITOLAK: Posisi Anda berada di luar area kantor yang ditentukan. Pastikan GPS aktif atau pindai kode QR pada layar kios kantor.',
       });
       return;
     }
@@ -300,19 +322,28 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
         lng: currentGps?.lng,
         fotoBase64: capturedPhoto,
         metode: showQrInput ? 'QR' : 'GPS',
-        qrToken: showQrInput ? qrTokenInput : undefined,
+        qrToken: showQrInput ? qrTokenInput.trim() : undefined,
         akurasiGps: currentGps?.akurasi,
         catatan: `Presensi Masuk ${todayRoster.shift}`,
       });
       if (todayRoster.lemburOtomatisJam > 0 && currentUser.berhakLembur) {
         setMessage({
           type: 'success',
-          text: `Absen Masuk berhasil! Jadwal Anda memiliki opsi Lembur Otomatis (+${todayRoster.lemburOtomatisJam} Jam) yang akan dikonfirmasi saat Absen Pulang.`,
+          text: isTodayOffOrHoliday
+            ? `Absen Masuk berhasil pada Hari Libur Nasional! Jadwal Anda memiliki Lembur Otomatis (+${todayRoster.lemburOtomatisJam} Jam) dengan tarif hari libur (2x–4x) yang dikonfirmasi saat Absen Pulang.`
+            : `Absen Masuk berhasil! Jadwal Anda memiliki opsi Lembur Otomatis (+${todayRoster.lemburOtomatisJam} Jam) yang akan dikonfirmasi saat Absen Pulang.`,
+        });
+      } else if (isTodayOffOrHoliday && currentUser.berhakLembur) {
+        setMessage({
+          type: 'success',
+          text: 'Absen Masuk berhasil pada jadwal OFF / Hari Libur! Saat Absen Pulang nanti, Anda akan diberikan opsi konfirmasi pengajuan lembur tarif hari libur (2x–4x PP 36/2021).',
         });
       } else {
-        setMessage({ type: 'success', text: 'Absen Masuk Berhasil dicatat lengkap dengan verifikasi foto selfie dan koordinat GPS!' });
+        setMessage({ type: 'success', text: 'Absen Masuk Berhasil dicatat lengkap dengan verifikasi foto selfie dan verifikasi lokasi!' });
       }
       setCapturedPhoto(null);
+      setQrTokenInput('');
+      setShowQrInput(false);
       stopCamera();
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'Gagal melakukan Absen Masuk';
@@ -420,9 +451,14 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
       return;
     }
 
-    // 2. Cek apakah shift memiliki lembur otomatis, pegawai berhak lembur, dan belum mengajukan lembur untuk tanggalShift ini
+    // 2. Cek apakah shift memiliki lembur otomatis ATAU pegawai bekerja pada hari OFF/Libur, dan belum mengajukan lembur untuk tanggalShift ini
     const hasOpenAttendance = Boolean(attendanceToday && attendanceToday.clockInAt && !attendanceToday.clockOutAt);
-    if (hasOpenAttendance && activeShiftRoster.lemburOtomatisJam > 0 && currentUser.berhakLembur) {
+    const shouldPromptClockOutOvertime =
+      hasOpenAttendance &&
+      currentUser.berhakLembur &&
+      (activeShiftRoster.lemburOtomatisJam > 0 || isOffOrHolidayShift);
+
+    if (shouldPromptClockOutOvertime) {
       const shiftSpls = db
         .getOvertimeRequests()
         .filter((s) => s.employeeId === currentUser.id && s.tanggal === tanggalShift);
@@ -432,14 +468,33 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
 
       if (!activeSubmittedSpl) {
         const existingDraftSpl = shiftSpls.find((s) => s.status === 'DRAFT');
-        const totalJam = existingDraftSpl ? existingDraftSpl.totalJam : activeShiftRoster.lemburOtomatisJam;
-        const windowTimes = existingDraftSpl
-          ? { jamMulai: existingDraftSpl.jamMulai, jamSelesai: existingDraftSpl.jamSelesai }
-          : computeAutoOvertimeWindow(
-              activeShiftRoster.jamSelesai,
-              totalJam,
-              activeShiftRoster.shift
-            );
+        const isPureOffOvertime = activeShiftRoster.lemburOtomatisJam <= 0 && isOffOrHolidayShift;
+
+        let totalJam = existingDraftSpl ? existingDraftSpl.totalJam : activeShiftRoster.lemburOtomatisJam;
+        let windowTimes: { jamMulai: string; jamSelesai: string };
+
+        if (existingDraftSpl) {
+          windowTimes = { jamMulai: existingDraftSpl.jamMulai, jamSelesai: existingDraftSpl.jamSelesai };
+        } else if (isPureOffOvertime && attendanceToday?.clockInAt) {
+          const clockInDt = new Date(attendanceToday.clockInAt);
+          const clockOutNow = new Date();
+          const formatHm = (d: Date) =>
+            `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+          windowTimes = {
+            jamMulai: formatHm(clockInDt),
+            jamSelesai: formatHm(clockOutNow),
+          };
+          const elapsedHours = Math.max(0, (clockOutNow.getTime() - clockInDt.getTime()) / (1000 * 60 * 60));
+          const roundedHalf = Math.round(elapsedHours * 2) / 2;
+          totalJam = roundedHalf >= 0.5 ? roundedHalf : 1;
+        } else {
+          windowTimes = computeAutoOvertimeWindow(
+            activeShiftRoster.jamSelesai,
+            totalJam,
+            activeShiftRoster.shift
+          );
+        }
+
         const requiredCount = Math.max(1, Math.ceil(totalJam));
         const initialItems: OvertimeHourlyItem[] = Array.from({ length: requiredCount }, (_, idx) => {
           const existing = existingDraftSpl?.items?.find((it) => it.jamKe === idx + 1) || existingDraftSpl?.items?.[idx];
@@ -451,6 +506,7 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
 
         setClockOutOvertimeModal({
           step: 'ASK',
+          mode: isPureOffOvertime ? 'LIBUR_OFF' : 'SHIFT_AUTO',
           tanggal: tanggalShift,
           jamMulai: windowTimes.jamMulai,
           jamSelesai: windowTimes.jamSelesai,
@@ -481,7 +537,9 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
     }
 
     await executeClockOut(
-      'Absen Pulang Berhasil dicatat tanpa pengajuan lembur otomatis.'
+      modalData?.mode === 'LIBUR_OFF'
+        ? 'Absen Pulang Berhasil dicatat tanpa pengajuan lembur hari OFF/Libur.'
+        : 'Absen Pulang Berhasil dicatat tanpa pengajuan lembur otomatis.'
     );
   };
 
@@ -490,7 +548,7 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
     e.preventDefault();
     if (!clockOutOvertimeModal) return;
 
-    const { existingDraftSpl, tanggal, jamMulai, jamSelesai, totalJam, items } = clockOutOvertimeModal;
+    const { existingDraftSpl, mode, tanggal, jamMulai, jamSelesai, totalJam, items } = clockOutOvertimeModal;
     const requiredCount = Math.max(1, Math.ceil(totalJam));
 
     for (let i = 0; i < requiredCount; i++) {
@@ -519,14 +577,16 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
           jamMulai,
           jamSelesai,
           totalJam,
-          tipe: 'OTOMATIS_SHIFT',
+          tipe: mode === 'LIBUR_OFF' ? 'SUSULAN' : 'OTOMATIS_SHIFT',
           items,
         });
       }
 
       setClockOutOvertimeModal(null);
       await executeClockOut(
-        `Lembur Otomatis (+${totalJam} Jam) berhasil diajukan ke Koordinator & Absen Pulang Berhasil dicatat!`
+        mode === 'LIBUR_OFF'
+          ? `Lembur Hari OFF/Libur (${totalJam} Jam · Tarif 2x–4x) berhasil diajukan & Absen Pulang Berhasil dicatat!`
+          : `Lembur Otomatis (+${totalJam} Jam) berhasil diajukan ke Koordinator & Absen Pulang Berhasil dicatat!`
       );
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : 'Gagal mengirim pengajuan lembur otomatis.';
@@ -677,6 +737,11 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
                 + Lembur Otomatis {todayRoster.lemburOtomatisJam} Jam
               </span>
             )}
+            {isTodayOffOrHoliday && (
+              <span className="px-2 py-0.5 rounded-full text-[10px] bg-indigo-100 text-indigo-800 dark:bg-indigo-950/80 dark:text-indigo-300 font-semibold">
+                Jadwal OFF / Libur · Tarif Lembur 2x–4x
+              </span>
+            )}
           </div>
         </div>
 
@@ -817,41 +882,41 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
               )}
             </div>
 
-            {/* Dynamic QR Fallback Option */}
-            <div className="flex items-center justify-between text-xs pt-1">
-              <span className="text-slate-500">Alternatif QR Lokasi</span>
-              <button
-                onClick={() => setShowQrInput(!showQrInput)}
-                className="text-sky-600 dark:text-sky-400 font-semibold hover:underline flex items-center gap-1"
-              >
-                <QrCode className="w-3.5 h-3.5" />
-                <span>{showQrInput ? 'Tutup Input QR' : 'Gunakan Kode QR'}</span>
-              </button>
-            </div>
-
-            {showQrInput && (
-              <div className="p-4 rounded-2xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-sky-900 dark:text-sky-300">
-                    Masukkan Token QR Display Kantor
-                  </span>
-                  {lokasi && (
-                    <button
-                      onClick={() => onOpenQrModal(lokasi)}
-                      className="text-sky-600 dark:text-sky-400 hover:underline font-medium"
-                    >
-                      Tampilkan Layar QR Kantor
-                    </button>
-                  )}
+            {/* Dynamic QR Fallback Option — Khusus untuk scan layar kios resmi kantor saat Absen Masuk */}
+            {!attendanceToday?.clockInAt && (
+              <>
+                <div className="flex items-center justify-between text-xs pt-1">
+                  <span className="text-slate-500">Alternatif QR Kios Kantor</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowQrInput(!showQrInput)}
+                    className="text-sky-600 dark:text-sky-400 font-semibold hover:underline flex items-center gap-1"
+                  >
+                    <QrCode className="w-3.5 h-3.5" />
+                    <span>{showQrInput ? 'Tutup Input QR' : 'Pindai / Input Kode QR'}</span>
+                  </button>
                 </div>
-                <input
-                  type="text"
-                  placeholder="Scan atau tempel kode QR lokasi (contoh: QR-loc-jkt-...)"
-                  value={qrTokenInput}
-                  onChange={(e) => setQrTokenInput(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
-                />
-              </div>
+
+                {showQrInput && (
+                  <div className="p-4 rounded-2xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 space-y-2">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs">
+                      <span className="font-semibold text-sky-900 dark:text-sky-300">
+                        Masukkan Token QR Display Kantor
+                      </span>
+                      <span className="text-[11px] text-sky-700/80 dark:text-sky-400/80">
+                        Pindai dari layar kios kantor (dikelola HC/IT)
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="Tempel hasil pindai kode QR dari layar kios kantor"
+                      value={qrTokenInput}
+                      onChange={(e) => setQrTokenInput(e.target.value)}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
+                    />
+                  </div>
+                )}
+              </>
             )}
 
             {/* Front Camera Selfie Module - Ditempatkan di atas tombol absen agar nyaman di HP */}
@@ -951,11 +1016,11 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
               </div>
 
               <div className={`p-2.5 rounded-xl border flex items-center gap-2 ${
-                isInsideRadius || showQrInput || attendanceToday?.clockInAt
+                isInsideRadius || (showQrInput && qrTokenInput.trim()) || attendanceToday?.clockInAt
                   ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-300 dark:border-emerald-800 text-emerald-800 dark:text-emerald-300'
                   : 'bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300'
               }`}>
-                {isInsideRadius || showQrInput || attendanceToday?.clockInAt ? (
+                {isInsideRadius || (showQrInput && qrTokenInput.trim()) || attendanceToday?.clockInAt ? (
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 ) : (
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
@@ -970,7 +1035,7 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
                       : isInsideRadius
                       ? 'Dalam area kantor'
                       : showQrInput
-                      ? 'Token QR aktif'
+                      ? (qrTokenInput.trim() ? 'Token QR siap diverifikasi' : 'Menunggu scan QR kios kantor')
                       : distance !== null
                       ? 'Di luar area kantor'
                       : 'Mendeteksi lokasi...'}
@@ -987,7 +1052,7 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
                 className={`py-3.5 px-4 rounded-2xl font-semibold text-sm transition-all flex items-center justify-center gap-2 ${
                   attendanceToday?.clockInAt
                     ? 'bg-slate-100 text-slate-400 border border-slate-200 cursor-not-allowed dark:bg-slate-800 dark:text-slate-600'
-                    : (!capturedPhoto || (!isInsideRadius && !showQrInput))
+                    : (!capturedPhoto || (!isInsideRadius && !(showQrInput && qrTokenInput.trim())))
                     ? 'bg-emerald-700/60 hover:bg-emerald-700 text-white/90 shadow-sm'
                     : 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20 active:scale-[0.98]'
                 }`}
@@ -1131,11 +1196,16 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
                         </span>
                       </div>
 
-                      <div className="text-[11px] text-slate-500">
-                        Tipe: <strong>{spl.tipe}</strong>
+                      <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5">
+                        <span>Tipe: <strong>{spl.tipe}</strong></span>
                         {spl.hasil && (
-                          <span className="ml-2 font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                          <span className="font-mono font-bold text-emerald-600 dark:text-emerald-400">
                             · Terhitung: {spl.hasil.jamDibayar ?? spl.totalJam} Jam
+                          </span>
+                        )}
+                        {(spl.hasil?.jenisHari === 'LIBUR_5_HARI' || spl.hasil?.jenisHari === 'LIBUR_6_HARI') && (
+                          <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300 text-[10px] font-semibold">
+                            Tarif Libur / OFF (2x–4x)
                           </span>
                         )}
                       </div>
@@ -1359,6 +1429,37 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
                 </div>
               </div>
 
+              {/* Indikator Tarif Hari Kerja vs Hari OFF / Libur Nasional */}
+              <div
+                className={`p-3 rounded-xl border text-[11px] leading-relaxed ${
+                  splIsOffOrHoliday
+                    ? 'bg-indigo-50 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-200'
+                    : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300'
+                }`}
+              >
+                <div className="font-bold flex items-center justify-between gap-2">
+                  <span>
+                    {splIsOffOrHoliday
+                      ? `Status Tanggal: ${splIsHoliday ? 'Hari Libur Nasional' : 'Jadwal OFF'}`
+                      : `Status Tanggal: Hari Kerja (${splDayRoster.shift})`}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold ${
+                      splIsOffOrHoliday
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-200 dark:bg-slate-700 text-slate-800 dark:text-slate-200'
+                    }`}
+                  >
+                    {splIsOffOrHoliday ? `Tarif Libur (${splPolaHari})` : 'Tarif Kerja Biasa'}
+                  </span>
+                </div>
+                <p className="mt-1 opacity-90">
+                  {splIsOffOrHoliday
+                    ? 'Seluruh jam kerja di hari OFF / Libur dihitung penuh sebagai jam lembur (tanpa pemotongan jam normal) dengan pengali 2x, 3x, dan 4x per jam sesuai PP 36/2021.'
+                    : 'Tarif lembur hari kerja biasa berlaku (1,5x untuk jam pertama dan 2x untuk jam berikutnya sesuai PP 36/2021).'}
+                </p>
+              </div>
+
               {/* Hourly Activity Breakdown */}
               <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
                 <div className="flex items-center justify-between">
@@ -1502,18 +1603,22 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
         </div>
       )}
 
-      {/* Modal Konfirmasi Lembur Otomatis Sebelum Absen Pulang */}
+      {/* Modal Konfirmasi Lembur Otomatis / Hari OFF Sebelum Absen Pulang */}
       {clockOutOvertimeModal && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-amber-500" />
-                  <span>Konfirmasi Lembur Otomatis Shift</span>
+                  <Clock className={`w-4 h-4 ${clockOutOvertimeModal.mode === 'LIBUR_OFF' ? 'text-indigo-500' : 'text-amber-500'}`} />
+                  <span>
+                    {clockOutOvertimeModal.mode === 'LIBUR_OFF'
+                      ? 'Konfirmasi Lembur Hari OFF / Libur'
+                      : 'Konfirmasi Lembur Otomatis Shift'}
+                  </span>
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Tanggal Shift {clockOutOvertimeModal.tanggal} · {clockOutOvertimeModal.jamMulai} – {clockOutOvertimeModal.jamSelesai} (+{clockOutOvertimeModal.totalJam} Jam)
+                  Tanggal Shift {clockOutOvertimeModal.tanggal} · {clockOutOvertimeModal.jamMulai} – {clockOutOvertimeModal.jamSelesai} ({clockOutOvertimeModal.totalJam} Jam)
                 </p>
               </div>
               <button
@@ -1534,12 +1639,28 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
 
             {clockOutOvertimeModal.step === 'ASK' ? (
               <div className="space-y-4 text-xs">
-                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-amber-950 dark:text-amber-200 space-y-1.5">
+                <div
+                  className={`p-4 rounded-2xl border space-y-1.5 ${
+                    clockOutOvertimeModal.mode === 'LIBUR_OFF'
+                      ? 'bg-indigo-50 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800 text-indigo-950 dark:text-indigo-200'
+                      : 'bg-amber-50 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800 text-amber-950 dark:text-amber-200'
+                  }`}
+                >
                   <p className="font-semibold text-sm">
-                    Apakah Anda mengajukan Lembur Otomatis (+{clockOutOvertimeModal.totalJam} Jam) hari ini?
+                    {clockOutOvertimeModal.mode === 'LIBUR_OFF'
+                      ? `Anda bekerja di jadwal OFF / Hari Libur (${clockOutOvertimeModal.totalJam} Jam). Ajukan sebagai Lembur?`
+                      : `Apakah Anda mengajukan Lembur Otomatis (+${clockOutOvertimeModal.totalJam} Jam) hari ini?`}
                   </p>
-                  <p className="text-amber-800 dark:text-amber-300 leading-relaxed">
-                    Anda belum mengisi pengajuan lembur untuk shift ini. Jika memilih <strong>Ya</strong>, Anda wajib mengisi uraian pekerjaan per jam sebelum Absen Pulang diproses dan dikirim ke antrean persetujuan Koordinator.
+                  <p
+                    className={`leading-relaxed ${
+                      clockOutOvertimeModal.mode === 'LIBUR_OFF'
+                        ? 'text-indigo-800 dark:text-indigo-300'
+                        : 'text-amber-800 dark:text-amber-300'
+                    }`}
+                  >
+                    {clockOutOvertimeModal.mode === 'LIBUR_OFF'
+                      ? 'Jam kerja di hari OFF / Libur dihitung menggunakan tarif hari libur resmi (2x / 3x / 4x PP 36/2021) tanpa pemotongan jam kerja normal. Jika memilih Ya, lengkapi uraian pekerjaan per jam sebelum Absen Pulang diproses.'
+                      : 'Anda belum mengisi pengajuan lembur untuk shift ini. Jika memilih Ya, Anda wajib mengisi uraian pekerjaan per jam sebelum Absen Pulang diproses dan dikirim ke antrean persetujuan.'}
                   </p>
                 </div>
 
@@ -1560,10 +1681,14 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
                         prev ? { ...prev, step: 'FILL_ITEMS', error: null } : null
                       )
                     }
-                    className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white font-semibold flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50"
+                    className={`px-4 py-2.5 rounded-xl text-white font-semibold flex items-center justify-center gap-1.5 shadow-sm disabled:opacity-50 ${
+                      clockOutOvertimeModal.mode === 'LIBUR_OFF'
+                        ? 'bg-indigo-600 hover:bg-indigo-500'
+                        : 'bg-amber-600 hover:bg-amber-500'
+                    }`}
                   >
                     <FileText className="w-4 h-4" />
-                    <span>Ya, Ajukan Lembur (+{clockOutOvertimeModal.totalJam} Jam)</span>
+                    <span>Ya, Ajukan Lembur ({clockOutOvertimeModal.totalJam} Jam)</span>
                   </button>
                 </div>
               </div>

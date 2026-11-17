@@ -161,6 +161,8 @@ export interface Attendance {
   clockOutAt?: string; // ISO string
   fotoIn?: string; // Data URL or Storage URL
   fotoOut?: string;
+  hasFotoIn?: boolean;
+  hasFotoOut?: boolean;
   latIn?: number;
   lngIn?: number;
   jarakIn?: number; // meter

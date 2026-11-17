@@ -1,36 +1,61 @@
 import mongoose from 'mongoose';
 import { OvertimeRateModel } from './models';
 
-const MONGODB_URI = process.env.MONGODB_URI || 'mongodb+srv://sgthcsci_db_user:D8842qv9pQc26LgU@cluster0.8r1jdet.mongodb.net/absensi_db?retryWrites=true&w=majority';
+const FALLBACK_URI = 'mongodb+srv://sgthcsci_db_user:D8842qv9pQc26LgU@cluster0.8r1jdet.mongodb.net/absensi_db?retryWrites=true&w=majority';
 
 export let isConnectedToMongo = false;
 export let mongoHost = 'cluster0.8r1jdet.mongodb.net';
 
+let inFlightConnect: Promise<typeof mongoose> | null = null;
+
+mongoose.connection.on('connected', () => {
+  isConnectedToMongo = true;
+});
+mongoose.connection.on('disconnected', () => {
+  isConnectedToMongo = false;
+});
+mongoose.connection.on('error', () => {
+  isConnectedToMongo = false;
+});
+
 export async function connectMongo(): Promise<typeof mongoose> {
-  if (mongoose.connection.readyState >= 1) {
+  if (mongoose.connection.readyState === 1) {
     isConnectedToMongo = true;
     return mongoose;
   }
 
-  try {
-    console.log('[MongoDB] Menghubungkan ke MongoDB Atlas...');
-    const conn = await mongoose.connect(MONGODB_URI, {
-      serverSelectionTimeoutMS: 8000,
-      socketTimeoutMS: 45000,
-    });
-
-    isConnectedToMongo = true;
-    mongoHost = conn.connection.host || 'cluster0.8r1jdet.mongodb.net';
-    console.log(`[MongoDB] Terhubung ke MongoDB Atlas: ${mongoHost} / ${conn.connection.name}`);
-
-    await ensureStaticOvertimeRates();
-
-    return conn;
-  } catch (err: any) {
-    console.error('[MongoDB] Gagal terhubung ke MongoDB Atlas:', err.message);
-    isConnectedToMongo = false;
-    throw err;
+  if (inFlightConnect) {
+    return inFlightConnect;
   }
+
+  const uri = process.env.MONGODB_URI || FALLBACK_URI;
+  inFlightConnect = (async () => {
+    try {
+      console.log('[MongoDB] Menghubungkan ke MongoDB Atlas...');
+      const conn = await mongoose.connect(uri, {
+        serverSelectionTimeoutMS: 15000,
+        socketTimeoutMS: 45000,
+        maxPoolSize: 10,
+        minPoolSize: 0,
+      });
+
+      isConnectedToMongo = true;
+      mongoHost = conn.connection.host || 'cluster0.8r1jdet.mongodb.net';
+      console.log(`[MongoDB] Terhubung ke MongoDB Atlas: ${mongoHost} / ${conn.connection.name}`);
+
+      await ensureStaticOvertimeRates();
+
+      return conn;
+    } catch (err: any) {
+      console.error('[MongoDB] Gagal terhubung ke MongoDB Atlas:', err.message);
+      isConnectedToMongo = false;
+      throw err;
+    } finally {
+      inFlightConnect = null;
+    }
+  })();
+
+  return inFlightConnect;
 }
 
 async function ensureStaticOvertimeRates() {

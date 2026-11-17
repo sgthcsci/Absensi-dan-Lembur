@@ -92,13 +92,14 @@ export class GeofenceService {
     expiresAt: number;
     intervalStep: number;
   } {
+    const effectiveSecret = secret && secret.trim() ? secret.trim() : 'absensi-secret';
     const stepDurationMs = 5 * 60 * 1000; // 5 menit
     const now = Date.now();
     const intervalStep = Math.floor(now / stepDurationMs);
     const expiresAt = (intervalStep + 1) * stepDurationMs;
 
     // Token sederhana deterministic berbasis location, secret, dan intervalStep
-    const raw = `${lokasiId}:${secret}:${intervalStep}`;
+    const raw = `${lokasiId}:${effectiveSecret}:${intervalStep}`;
     let hash = 0;
     for (let i = 0; i < raw.length; i++) {
       hash = (hash << 5) - hash + raw.charCodeAt(i);
@@ -117,13 +118,14 @@ export class GeofenceService {
     lokasiId: string,
     secret: string = 'absensi-secret'
   ): boolean {
+    const effectiveSecret = secret && secret.trim() ? secret.trim() : 'absensi-secret';
     const stepDurationMs = 5 * 60 * 1000;
     const now = Date.now();
     const currentStep = Math.floor(now / stepDurationMs);
 
     // Cek step sekarang dan step sebelumnya (-1)
     for (let step = currentStep - 1; step <= currentStep + 1; step++) {
-      const raw = `${lokasiId}:${secret}:${step}`;
+      const raw = `${lokasiId}:${effectiveSecret}:${step}`;
       let hash = 0;
       for (let i = 0; i < raw.length; i++) {
         hash = (hash << 5) - hash + raw.charCodeAt(i);

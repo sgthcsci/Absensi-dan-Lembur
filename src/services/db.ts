@@ -267,6 +267,15 @@ class DatabaseStore {
         this.rosters = nextRosters;
       }
 
+      if (Array.isArray(data.holidays)) {
+        const nextHolidays = new Map<string, Holiday>();
+        data.holidays.forEach((h: any) => {
+          const id = h._id || h.id;
+          nextHolidays.set(id, { ...h, id });
+        });
+        this.holidays = nextHolidays;
+      }
+
       if (Array.isArray(data.auditLogs)) {
         const nextLogs = new Map<string, AuditLog>();
         data.auditLogs.forEach((log: any) => {

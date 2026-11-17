@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { Employee, Location } from '../types';
+import { Employee } from '../types';
 import { db } from '../services/db';
 import {
   Clock,
@@ -24,7 +24,6 @@ interface SidebarProps {
   setActiveTab: (tab: 'pegawai' | 'approval' | 'hc' | 'manajemen' | 'logs') => void;
   pendingApprovalCount: number;
   onLogout: () => void;
-  onOpenQrModal?: (loc: Location) => void;
   isMobileOpen: boolean;
   setIsMobileOpen: (open: boolean) => void;
 }

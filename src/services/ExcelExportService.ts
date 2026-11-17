@@ -6,6 +6,7 @@
 import ExcelJS from 'exceljs';
 import { Attendance, Employee, Location, OvertimeRequest, Roster, Salary, Schedule, Team, UserRole } from '../types';
 import { RosterGenerator } from './RosterGenerator';
+import { db } from './db';
 
 export interface MonthlyEmployeePayrollRecap {
   employee: Employee;
@@ -1251,7 +1252,8 @@ export class ExcelExportService {
                 (s) => s.id === schKey || s.kode === schKey || (s as any)._id === schKey
               );
               const shiftRes = RosterGenerator.hitungShiftHarian(dateStr, emp.tipeJadwalId, team, ros, schedule);
-              if (shiftRes.isLibur || shiftRes.shift === 'OFF') {
+              const isHolidayDay = db.isHoliday(dateStr, emp.lokasiId);
+              if (isHolidayDay || shiftRes.isLibur || shiftRes.shift === 'OFF') {
                 code = 'L';
               } else {
                 code = 'A'; // Hari kerja roster tanpa presensi/sakit -> ALPA

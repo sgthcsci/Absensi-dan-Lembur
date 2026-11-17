@@ -243,16 +243,6 @@ export class LemburService {
     const schedule = db.getScheduleById(team?.jadwalId || employee.tipeJadwalId);
     const normalHours = schedule && schedule.jamKerjaNormal > 0 ? schedule.jamKerjaNormal : 8;
 
-    const attendance = db.getAttendanceByEmployeeAndDate(employee.id, spl.tanggal);
-    let jamAktual = spl.totalJam;
-    if (attendance && attendance.clockInAt && attendance.clockOutAt) {
-      const inMs = new Date(attendance.clockInAt).getTime();
-      const outMs = new Date(attendance.clockOutAt).getTime();
-      const totalDurasiJam = (outMs - inMs) / (1000 * 60 * 60);
-      jamAktual = Math.max(0, Math.round((totalDurasiJam - normalHours) * 10) / 10);
-      if (jamAktual === 0) jamAktual = spl.totalJam;
-    }
-
     // Tentukan jenis hari (KERJA_BIASA / LIBUR_5_HARI / LIBUR_6_HARI)
     const existingOverride = db.getRoster(employee.id, spl.tanggal);
     const daySchedule = RosterGenerator.hitungShiftHarian(
@@ -265,9 +255,22 @@ export class LemburService {
 
     let jenisHari: DayType = 'KERJA_BIASA';
     const isHol = db.isHoliday(spl.tanggal, employee.lokasiId);
+    const isLiburOrHoliday = daySchedule.isLibur || isHol;
 
-    if (daySchedule.isLibur || isHol) {
+    if (isLiburOrHoliday) {
       jenisHari = schedule && schedule.hariKerjaPerMinggu === 6 ? 'LIBUR_6_HARI' : 'LIBUR_5_HARI';
+    }
+
+    const attendance = db.getAttendanceByEmployeeAndDate(employee.id, spl.tanggal);
+    let jamAktual = spl.totalJam;
+    if (attendance && attendance.clockInAt && attendance.clockOutAt) {
+      const inMs = new Date(attendance.clockInAt).getTime();
+      const outMs = new Date(attendance.clockOutAt).getTime();
+      const totalDurasiJam = Math.max(0, (outMs - inMs) / (1000 * 60 * 60));
+      jamAktual = isLiburOrHoliday
+        ? Math.round(totalDurasiJam * 10) / 10
+        : Math.max(0, Math.round((totalDurasiJam - normalHours) * 10) / 10);
+      if (jamAktual === 0) jamAktual = spl.totalJam;
     }
 
     const customRates = db.getOvertimeRates();

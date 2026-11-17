@@ -193,6 +193,7 @@ export default function App() {
   const pendingApprovalCount = allSpls.filter((spl) =>
     HierarchyService.canUserApproveSpl(currentUser, spl, subordinateIds)
   ).length;
+  const canDisplayOfficeQr = currentUser.roles.some((r) => ['HC', 'IT'].includes(r));
 
   return (
     <div className="flex h-screen overflow-hidden bg-slate-100/80 dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-sans transition-colors antialiased">
@@ -203,7 +204,6 @@ export default function App() {
         setActiveTab={setActiveTab}
         pendingApprovalCount={pendingApprovalCount}
         onLogout={handleLogout}
-        onOpenQrModal={(loc) => setActiveQrLocation(loc)}
         isMobileOpen={isMobileMenuOpen}
         setIsMobileOpen={setIsMobileMenuOpen}
       />
@@ -215,7 +215,7 @@ export default function App() {
           currentUser={currentUser}
           activeTab={activeTab}
           pendingApprovalCount={pendingApprovalCount}
-          onOpenQrModal={(loc) => setActiveQrLocation(loc)}
+          onOpenQrModal={canDisplayOfficeQr ? (loc) => setActiveQrLocation(loc) : undefined}
           onOpenMobileMenu={() => setIsMobileMenuOpen(true)}
           onLogout={handleLogout}
           onOpenChangePassword={() => setIsChangePasswordOpen(true)}
@@ -224,10 +224,7 @@ export default function App() {
         {/* Dynamic Workspace Container */}
         <main className="flex-1 px-3 sm:px-6 lg:px-8 py-5 pb-24 md:pb-8 max-w-7xl w-full mx-auto">
           {activeTab === 'pegawai' && (
-            <PegawaiAbsensiView
-              currentUser={currentUser}
-              onOpenQrModal={(loc) => setActiveQrLocation(loc)}
-            />
+            <PegawaiAbsensiView currentUser={currentUser} />
           )}
 
           {activeTab === 'approval' && (
@@ -237,7 +234,9 @@ export default function App() {
           {activeTab === 'hc' && (
             <HcMasterDataView
               currentUser={currentUser}
-              onOpenQrModal={(loc) => setActiveQrLocation(loc)}
+              onOpenQrModal={(loc) => {
+                if (canDisplayOfficeQr) setActiveQrLocation(loc);
+              }}
             />
           )}
 
@@ -272,8 +271,8 @@ export default function App() {
         onOpenMobileMenu={() => setIsMobileMenuOpen(true)}
       />
 
-      {/* Modal Dynamic QR Display for Office */}
-      {activeQrLocation && (
+      {/* Modal Dynamic QR Display for Office — Khusus HC / IT */}
+      {activeQrLocation && canDisplayOfficeQr && (
         <QrCodeModal
           location={activeQrLocation}
           onClose={() => setActiveQrLocation(null)}
