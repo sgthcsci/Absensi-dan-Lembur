@@ -3,10 +3,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Attendance, AttendanceMethod, Employee, Location, UserRole } from '../types';
+import { Attendance, AttendanceMethod, Employee, Location, OvertimeRequest, Schedule, UserRole } from '../types';
 import { db } from './db';
 import { GeofenceService } from './GeofenceService';
-import { RosterGenerator } from './RosterGenerator';
+import { RosterDayResult, RosterGenerator } from './RosterGenerator';
 import { StorageService } from './StorageService';
 import { ApiClient } from './apiClient';
 
@@ -36,7 +36,99 @@ export interface ClockOutParams {
   userAgent?: string;
 }
 
+export interface ActiveShiftContext {
+  todayStr: string;
+  tanggalShift: string;
+  todayRoster: RosterDayResult;
+  activeShiftRoster: RosterDayResult;
+  isHolidayToday: boolean;
+  isOffOrHolidayShift: boolean;
+  isTodayOffOrHoliday: boolean;
+  attendanceActive: Attendance | undefined;
+  isOpenOvernightFromYesterday: boolean;
+}
+
 export class AbsensiService {
+  /**
+   * Menentukan tanggal shift aktif pegawai secara deterministik, termasuk transisi shift malam ke OFF/PAGI/NORMAL
+   * serta menghindari salah baca hari sebelumnya pada hari pertama shift malam (sebelum jam 12:00).
+   */
+  public static resolveActiveShiftContext(
+    employee: Employee,
+    now: Date = new Date(),
+    fallbackSchedule?: Schedule
+  ): ActiveShiftContext {
+    const todayStr = RosterGenerator.formatDate(now);
+    const yesterdayDate = new Date(now);
+    yesterdayDate.setDate(yesterdayDate.getDate() - 1);
+    const yesterdayStr = RosterGenerator.formatDate(yesterdayDate);
+
+    const team = employee.teamId ? db.getTeamById(employee.teamId) : undefined;
+    const schedule = db.getScheduleById(team?.jadwalId || employee.tipeJadwalId) || fallbackSchedule;
+
+    const todayOverride = db.getRoster(employee.id, todayStr);
+    const todayRoster = RosterGenerator.hitungShiftHarian(
+      todayStr,
+      employee.tipeJadwalId,
+      team,
+      todayOverride,
+      schedule
+    );
+
+    const yesterdayOverride = db.getRoster(employee.id, yesterdayStr);
+    const yesterdayRoster = RosterGenerator.hitungShiftHarian(
+      yesterdayStr,
+      employee.tipeJadwalId,
+      team,
+      yesterdayOverride,
+      schedule
+    );
+
+    const yesterdayAtt = db.getAttendanceByEmployeeAndDate(employee.id, yesterdayStr);
+    const todayAtt = db.getAttendanceByEmployeeAndDate(employee.id, todayStr);
+
+    let tanggalShift = todayStr;
+    let activeShiftRoster = todayRoster;
+    let isOpenOvernightFromYesterday = false;
+
+    // 1. Prioritas tertinggi: Ada sesi presensi kemarin yang masih terbuka (belum Absen Pulang) dan < 22 jam lalu
+    if (yesterdayAtt && yesterdayAtt.clockInAt && !yesterdayAtt.clockOutAt) {
+      const elapsedHours = (now.getTime() - new Date(yesterdayAtt.clockInAt).getTime()) / (1000 * 60 * 60);
+      if (elapsedHours >= -1 && elapsedHours < 22) {
+        tanggalShift = yesterdayStr;
+        activeShiftRoster = yesterdayRoster;
+        isOpenOvernightFromYesterday = true;
+      }
+    } else if (now.getHours() < 12 && yesterdayRoster.shift === 'MALAM') {
+      // 2. Sebelum jam 12 siang setelah shift MALAM kemarin (mis. telat absen masuk lewat tengah malam
+      //    atau baru selesai absen pulang pagi ini). Jika hari ini ada shift PAGI/NORMAL dan kemarin sudah pulang, pakai hari ini.
+      const finishedYesterdayAndWorkingToday =
+        Boolean(yesterdayAtt?.clockOutAt) &&
+        (todayRoster.shift === 'PAGI' || todayRoster.shift === 'NORMAL');
+      if (!finishedYesterdayAndWorkingToday) {
+        tanggalShift = yesterdayStr;
+        activeShiftRoster = yesterdayRoster;
+      }
+    }
+
+    const isHolidayToday = db.isHoliday(tanggalShift, employee.lokasiId);
+    const isOffOrHolidayShift = activeShiftRoster.isLibur || isHolidayToday;
+    const isTodayOffOrHoliday = todayRoster.isLibur || db.isHoliday(todayStr, employee.lokasiId);
+    const attendanceActive = tanggalShift === yesterdayStr ? yesterdayAtt : todayAtt;
+
+    return {
+      todayStr,
+      tanggalShift,
+      todayRoster,
+      activeShiftRoster,
+      isHolidayToday,
+      isOffOrHolidayShift,
+      isTodayOffOrHoliday,
+      attendanceActive,
+      isOpenOvernightFromYesterday,
+    };
+  }
+
   /**
    * Menjalankan Absen Masuk (Clock In)
    */
@@ -52,22 +144,10 @@ export class AbsensiService {
     }
 
     const now = new Date();
-    const team = employee.teamId ? db.getTeamById(employee.teamId) : undefined;
-    const schedule = db.getScheduleById(team?.jadwalId || employee.tipeJadwalId);
-    const existingOverride = db.getRoster(employee.id, RosterGenerator.formatDate(now));
-    const daySchedule = RosterGenerator.hitungShiftHarian(
-      RosterGenerator.formatDate(now),
-      employee.tipeJadwalId,
-      team,
-      existingOverride,
-      schedule
-    );
+    const shiftCtx = this.resolveActiveShiftContext(employee, now);
+    const { tanggalShift, activeShiftRoster: daySchedule, isHolidayToday: isHolidayShift } = shiftCtx;
 
-    // Tentukan tanggalShift (mempertimbangkan shift malam yang melintasi tengah malam)
-    const shiftType = daySchedule.shift === 'OFF' ? 'NORMAL' : daySchedule.shift;
-    const tanggalShift = GeofenceService.tentukanTanggalShift(now, shiftType);
-
-    // Cek apakah sudah absen hari ini
+    // Cek apakah sudah absen pada tanggal shift aktif
     const existingAttendance = db.getAttendanceByEmployeeAndDate(employee.id, tanggalShift);
     if (existingAttendance && existingAttendance.clockInAt) {
       throw new Error(`Anda sudah melakukan Absen Masuk untuk tanggal shift ${tanggalShift}!`);
@@ -104,7 +184,6 @@ export class AbsensiService {
     const fotoUrl = saved.path;
 
     // Tentukan status kehadiran (HADIR atau TERLAMBAT; tidak terlambat pada hari OFF/Libur)
-    const isHolidayShift = db.isHoliday(tanggalShift, employee.lokasiId);
     let statusKehadiran: 'HADIR' | 'TERLAMBAT' = 'HADIR';
     if (!daySchedule.isLibur && !isHolidayShift && daySchedule.jamMulai) {
       const [scheduleHour, scheduleMinute] = daySchedule.jamMulai.split(':').map(Number);
@@ -186,19 +265,8 @@ export class AbsensiService {
     }
 
     const now = new Date();
-    const team = employee.teamId ? db.getTeamById(employee.teamId) : undefined;
-    const schedule = db.getScheduleById(team?.jadwalId || employee.tipeJadwalId);
-    const existingOverride = db.getRoster(employee.id, RosterGenerator.formatDate(now));
-    const daySchedule = RosterGenerator.hitungShiftHarian(
-      RosterGenerator.formatDate(now),
-      employee.tipeJadwalId,
-      team,
-      existingOverride,
-      schedule
-    );
-
-    const shiftType = daySchedule.shift === 'OFF' ? 'NORMAL' : daySchedule.shift;
-    const tanggalShift = GeofenceService.tentukanTanggalShift(now, shiftType);
+    const shiftCtx = this.resolveActiveShiftContext(employee, now);
+    const tanggalShift = shiftCtx.tanggalShift;
 
     const attendance = db.getAttendanceByEmployeeAndDate(employee.id, tanggalShift);
     if (!attendance || !attendance.clockInAt) {
@@ -253,6 +321,14 @@ export class AbsensiService {
       };
 
       db.saveAttendance(updatedAttendance);
+      if (Array.isArray(serverRes?.updatedOvertimes)) {
+        for (const splDoc of serverRes.updatedOvertimes) {
+          const splId = splDoc?._id || splDoc?.id;
+          if (splId) {
+            db.saveOvertimeRequest({ ...splDoc, id: splId } as OvertimeRequest);
+          }
+        }
+      }
       return updatedAttendance;
     });
   }
@@ -326,6 +402,14 @@ export class AbsensiService {
       };
 
       db.saveAttendance(updatedAttendance);
+      if (Array.isArray(serverRes?.updatedOvertimes)) {
+        for (const splDoc of serverRes.updatedOvertimes) {
+          const splId = splDoc?._id || splDoc?.id;
+          if (splId) {
+            db.saveOvertimeRequest({ ...splDoc, id: splId } as OvertimeRequest);
+          }
+        }
+      }
 
       db.addAuditLog({
         id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,

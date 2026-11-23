@@ -267,10 +267,19 @@ export class LemburService {
       const inMs = new Date(attendance.clockInAt).getTime();
       const outMs = new Date(attendance.clockOutAt).getTime();
       const totalDurasiJam = Math.max(0, (outMs - inMs) / (1000 * 60 * 60));
+      let breakHours = schedule && schedule.jamIstirahat >= 0 ? schedule.jamIstirahat : 1;
+      if (existingOverride && existingOverride.source === 'OVERRIDE' && existingOverride.shift !== 'OFF') {
+        const ovrSpan = RosterGenerator.resolveShiftSpanHours(daySchedule.jamMulai, daySchedule.jamSelesai);
+        if (existingOverride.shift === 'NORMAL' || (ovrSpan > 0 && ovrSpan <= normalHours + 1.5)) {
+          breakHours = 1;
+        } else if ((existingOverride.shift === 'PAGI' || existingOverride.shift === 'MALAM') && ovrSpan >= 11.5) {
+          breakHours = Math.max(2, schedule?.jamIstirahat ?? 2);
+        }
+      }
+      const normalSpanHours = normalHours + breakHours;
       jamAktual = isLiburOrHoliday
         ? Math.round(totalDurasiJam * 10) / 10
-        : Math.max(0, Math.round((totalDurasiJam - normalHours) * 10) / 10);
-      if (jamAktual === 0) jamAktual = spl.totalJam;
+        : Math.max(0, Math.round((totalDurasiJam - normalSpanHours) * 10) / 10);
     }
 
     const customRates = db.getOvertimeRates();

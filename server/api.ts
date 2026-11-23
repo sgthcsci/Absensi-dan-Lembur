@@ -807,7 +807,9 @@ apiRouter.post('/attendance/clock-out', requireAuth, async (req: Request, res: R
     if (jarak !== undefined && Number.isFinite(Number(jarak))) record.jarakOut = Number(jarak);
     await record.save();
 
-    res.json({ success: true, record });
+    const updatedOvertimes = await recalculateSplsForEmployeeDateServer(canonicalEmpId, tanggalShift);
+
+    res.json({ success: true, record, updatedOvertimes });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1379,7 +1381,8 @@ apiRouter.post('/attendance/manual-correct', requireAuth, requireRoles('HC', 'IT
         alasan: String(alasan).trim(),
       });
 
-      return res.json({ success: true, record });
+      const updatedOvertimes = await recalculateSplsForEmployeeDateServer(record.employeeId, record.tanggalShift);
+      return res.json({ success: true, record, updatedOvertimes });
     }
 
     const oldRecord = record.toObject();
@@ -1410,7 +1413,9 @@ apiRouter.post('/attendance/manual-correct', requireAuth, requireRoles('HC', 'IT
       alasan: String(alasan).trim(),
     });
 
-    res.json({ success: true, record });
+    const updatedOvertimes = await recalculateSplsForEmployeeDateServer(record.employeeId, record.tanggalShift);
+
+    res.json({ success: true, record, updatedOvertimes });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -1796,6 +1801,54 @@ function resolvePengaliServer(
   return 4.0;
 }
 
+function resolveShiftSpanHoursServer(jamMulai?: string, jamSelesai?: string): number {
+  if (!jamMulai || !jamSelesai) return 0;
+  const [sH, sM] = String(jamMulai).split(':').map(Number);
+  const [eH, eM] = String(jamSelesai).split(':').map(Number);
+  if (!Number.isFinite(sH) || !Number.isFinite(sM) || !Number.isFinite(eH) || !Number.isFinite(eM)) {
+    return 0;
+  }
+  let diff = (eH * 60 + eM - (sH * 60 + sM)) / 60;
+  if (diff <= 0) diff += 24;
+  return Math.round(diff * 100) / 100;
+}
+
+function resolveDefaultShiftTimesServer(
+  shift: string,
+  schDoc: any,
+  teamDoc: any
+): { jamMulai?: string; jamSelesai?: string } {
+  if (shift === 'OFF') return {};
+
+  const phases =
+    Array.isArray(schDoc?.cyclePhases) && schDoc.cyclePhases.length > 0
+      ? schDoc.cyclePhases
+      : Array.isArray(teamDoc?.cyclePhases) && teamDoc.cyclePhases.length > 0
+      ? teamDoc.cyclePhases
+      : [];
+  const matchingPhase = phases.find((p: any) => p?.tipeShift === shift);
+  if (matchingPhase?.jamMulai && matchingPhase?.jamSelesai) {
+    return { jamMulai: matchingPhase.jamMulai, jamSelesai: matchingPhase.jamSelesai };
+  }
+
+  if (shift === 'PAGI') {
+    return {
+      jamMulai: teamDoc?.jamMulaiPagi || (schDoc?.kategori === 'SHIFT' ? schDoc.jamMulai : undefined) || '06:30',
+      jamSelesai: teamDoc?.jamSelesaiPagi || (schDoc?.kategori === 'SHIFT' ? schDoc.jamSelesai : undefined) || '18:30',
+    };
+  }
+  if (shift === 'MALAM') {
+    return {
+      jamMulai: teamDoc?.jamMulaiMalam || '18:30',
+      jamSelesai: teamDoc?.jamSelesaiMalam || '06:30',
+    };
+  }
+  return {
+    jamMulai: (schDoc?.kategori === 'STEADY_DAY' ? schDoc.jamMulai : undefined) || '08:00',
+    jamSelesai: (schDoc?.kategori === 'STEADY_DAY' ? schDoc.jamSelesai : undefined) || '17:00',
+  };
+}
+
 // Helper server-side kalkulasi biaya lembur PP 36/2021 (mendukung Hari Kerja Biasa, Hari OFF, & Hari Libur Nasional)
 async function calculateSplHasilServer(spl: any) {
   const empDoc = await findEmployeeFlexible(spl.employeeId);
@@ -1827,6 +1880,12 @@ async function calculateSplHasilServer(spl: any) {
     }
   }
 
+  const overrideRoster = await RosterModel.findOne({
+    employeeId: { $in: candidateEmpIds },
+    tanggal: spl.tanggal,
+    source: 'OVERRIDE',
+  }).lean();
+
   const dayIsOff = await isEmployeeDayOffServer(empDoc, spl.tanggal, teamDoc, schDoc, candidateEmpIds);
   const holidayDoc = await HolidayModel.findOne({
     tanggal: spl.tanggal,
@@ -1852,10 +1911,24 @@ async function calculateSplHasilServer(spl: any) {
     const inMs = new Date(attendance.clockInAt).getTime();
     const outMs = new Date(attendance.clockOutAt).getTime();
     const totalDurasiJam = Math.max(0, (outMs - inMs) / (1000 * 60 * 60));
-    const calcAktual = isLiburOrHoliday
+
+    let breakHours = schDoc && Number(schDoc.jamIstirahat) >= 0 ? Number(schDoc.jamIstirahat) : 1;
+    if (overrideRoster && overrideRoster.shift !== 'OFF') {
+      const ovrDefaults = resolveDefaultShiftTimesServer(overrideRoster.shift, schDoc, teamDoc);
+      const ovrSpan = resolveShiftSpanHoursServer(
+        overrideRoster.jamMulai || ovrDefaults.jamMulai,
+        overrideRoster.jamSelesai || ovrDefaults.jamSelesai
+      );
+      if (overrideRoster.shift === 'NORMAL' || (ovrSpan > 0 && ovrSpan <= normalHours + 1.5)) {
+        breakHours = 1;
+      } else if ((overrideRoster.shift === 'PAGI' || overrideRoster.shift === 'MALAM') && ovrSpan >= 11.5) {
+        breakHours = Math.max(2, Number(schDoc?.jamIstirahat ?? 2));
+      }
+    }
+    const normalSpanHours = normalHours + breakHours;
+    jamAktual = isLiburOrHoliday
       ? Math.round(totalDurasiJam * 10) / 10
-      : Math.max(0, Math.round((totalDurasiJam - normalHours) * 10) / 10);
-    if (calcAktual > 0) jamAktual = calcAktual;
+      : Math.max(0, Math.round((totalDurasiJam - normalSpanHours) * 10) / 10);
   }
 
   const customRates = await OvertimeRateModel.find({ jenisHari }).lean();
@@ -1902,6 +1975,34 @@ async function calculateSplHasilServer(spl: any) {
     rincian,
     nominal: Math.round(totalNominal),
   };
+}
+
+// Hitung ulang SPL eksisting yang sudah memiliki hasil ketika jam pulang / koreksi absensi / override roster berubah
+async function recalculateSplsForEmployeeDateServer(employeeId: string, tanggal: string) {
+  if (!employeeId || !tanggal) return [];
+  const empDoc = await findEmployeeFlexible(employeeId);
+  const canonicalEmpId = empDoc ? empDoc._id.toString() : String(employeeId).trim();
+  const candidateEmpIds = Array.from(new Set([canonicalEmpId, String(employeeId).trim()]));
+
+  const splDocs = await OvertimeRequestModel.find({
+    employeeId: { $in: candidateEmpIds },
+    tanggal,
+    status: { $nin: ['DRAFT', 'DITOLAK'] },
+  });
+
+  const updated: any[] = [];
+  for (const spl of splDocs) {
+    const hasComputedHasil = Boolean(
+      spl.hasil && (spl.hasil.nominal !== undefined || (spl.hasil.jamDisetujui ?? 0) > 0)
+    );
+    if (!hasComputedHasil && spl.status === 'MENUNGGU_KOORDINATOR') {
+      continue;
+    }
+    spl.hasil = await calculateSplHasilServer(spl);
+    await spl.save();
+    updated.push(spl.toObject());
+  }
+  return updated;
 }
 
 // 9. Overtime: Approve SPL (Tiered Approval Level 1 -> 2 Kabid/Ka.UP -> 3 Kabid Dukbis -> 4 Kacab)
@@ -2883,12 +2984,19 @@ apiRouter.post('/attendance/leave', requireAuth, requireRoles('HC', 'IT'), async
 // 14c. Attendance: Monitoring & Live Pull Data
 apiRouter.get('/attendance/monitoring', requireAuth, async (req: Request, res: Response) => {
   try {
-    const date = (req.query.date as string) || new Date().toISOString().substring(0, 10);
-    const [attendances, employees, locations, schedules] = await Promise.all([
+    const rawDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+      ? rawDate
+      : new Date().toISOString().substring(0, 10);
+
+    const [attendances, employees, locations, schedules, teams, rosters, holidays] = await Promise.all([
       AttendanceModel.find({ tanggalShift: date }).lean(),
       EmployeeModel.find({ aktif: true }).lean(),
       LocationModel.find().lean(),
       ScheduleModel.find().lean(),
+      TeamModel.find().lean(),
+      RosterModel.find({ tanggal: date, source: 'OVERRIDE' }).lean(),
+      HolidayModel.find({ tanggal: date }).lean(),
     ]);
 
     const attMap = new Map();
@@ -2896,42 +3004,61 @@ apiRouter.get('/attendance/monitoring', requireAuth, async (req: Request, res: R
       attMap.set(a.employeeId, a);
     });
     const locMap = new Map(locations.map((l) => [l._id.toString(), l.nama]));
-    const schMap = new Map(schedules.map((s) => [s.kode, s]));
-
-    const report = employees.map((emp) => {
-      const empIdStr = emp._id.toString();
-      const att = attMap.get(empIdStr) || attMap.get(emp.npp) || (emp as any).id && attMap.get((emp as any).id);
-      const schedule = schMap.get(emp.tipeJadwalId);
-      const lokasiNama = locMap.get(emp.lokasiId) || emp.lokasiId;
-
-      let status = 'ALPHA';
-      if (att) {
-        status = att.status;
-      }
-
-      return {
-        id: att?._id?.toString() || att?.id || `att-${empIdStr}-${date}`,
-        employeeId: empIdStr,
-        npp: emp.npp,
-        nama: emp.nama,
-        jabatan: emp.jabatan,
-        kategori: emp.kategori,
-        lokasiNama,
-        berhakLembur: emp.berhakLembur,
-        scheduleNama: schedule?.nama || emp.tipeJadwalId,
-        jamMasukJadwal: schedule?.jamMulai || '08:00',
-        clockInAt: att?.clockInAt || null,
-        clockOutAt: att?.clockOutAt || null,
-        fotoIn: att?.fotoIn || null,
-        fotoOut: att?.fotoOut || null,
-        latIn: att?.latIn || null,
-        lngIn: att?.lngIn || null,
-        jarakIn: att?.jarakIn || null,
-        metode: att?.metode || null,
-        status,
-        catatan: att?.catatan || null,
-      };
+    const schMap = new Map<string, any>();
+    schedules.forEach((s) => {
+      schMap.set(s.kode, s);
+      schMap.set(s._id.toString(), s);
     });
+    const teamMap = new Map(teams.map((t) => [t._id.toString(), t]));
+    const overrideMap = new Map(rosters.map((r) => [r.employeeId, r]));
+
+    const report = await Promise.all(
+      employees.map(async (emp) => {
+        const empIdStr = emp._id.toString();
+        const att = attMap.get(empIdStr) || attMap.get(emp.npp) || ((emp as any).id && attMap.get((emp as any).id));
+        const teamDoc = emp.teamId ? teamMap.get(emp.teamId) : null;
+        const schedule = schMap.get(teamDoc?.jadwalId || emp.tipeJadwalId) || schMap.get(emp.tipeJadwalId);
+        const lokasiNama = locMap.get(emp.lokasiId) || emp.lokasiId;
+        const overrideDoc = overrideMap.get(empIdStr);
+        const isHoliday = holidays.some((h) => !h.lokasiId || h.lokasiId === emp.lokasiId);
+        const isDayOff = await isEmployeeDayOffServer(emp, date, teamDoc, schedule, [empIdStr]);
+
+        let status = 'ALPHA';
+        if (att) {
+          status = att.status;
+        } else if (isDayOff || isHoliday) {
+          status = 'LIBUR';
+        }
+
+        const jamMasukJadwal =
+          overrideDoc && overrideDoc.shift !== 'OFF'
+            ? overrideDoc.jamMulai || resolveDefaultShiftTimesServer(overrideDoc.shift, schedule, teamDoc).jamMulai || '08:00'
+            : schedule?.jamMulai || '08:00';
+
+        return {
+          id: att?._id?.toString() || att?.id || `att-${empIdStr}-${date}`,
+          employeeId: empIdStr,
+          npp: emp.npp,
+          nama: emp.nama,
+          jabatan: emp.jabatan,
+          kategori: emp.kategori,
+          lokasiNama,
+          berhakLembur: emp.berhakLembur,
+          scheduleNama: schedule?.nama || emp.tipeJadwalId,
+          jamMasukJadwal,
+          clockInAt: att?.clockInAt || null,
+          clockOutAt: att?.clockOutAt || null,
+          fotoIn: att?.fotoIn || null,
+          fotoOut: att?.fotoOut || null,
+          latIn: att?.latIn || null,
+          lngIn: att?.lngIn || null,
+          jarakIn: att?.jarakIn || null,
+          metode: att?.metode || null,
+          status,
+          catatan: att?.catatan || null,
+        };
+      })
+    );
 
     res.json({ success: true, date, total: employees.length, report, attendances });
   } catch (err: any) {
@@ -2943,34 +3070,49 @@ apiRouter.get('/attendance/monitoring', requireAuth, async (req: Request, res: R
 apiRouter.post('/roster/override', requireAuth, requireRoles('HC', 'IT'), async (req: Request, res: Response) => {
   try {
     const { employeeId, tanggal, shift, jamMulai, jamSelesai, alasan } = req.body;
-    if (!employeeId || !tanggal || !shift) {
-      return res.status(400).json({ error: 'employeeId, tanggal, dan shift wajib diisi.' });
+    const allowedShifts = ['PAGI', 'MALAM', 'NORMAL', 'OFF'];
+    const trimmedDate = typeof tanggal === 'string' ? tanggal.trim() : '';
+    const trimmedShift = typeof shift === 'string' ? shift.trim().toUpperCase() : '';
+
+    if (!employeeId || !/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate) || !allowedShifts.includes(trimmedShift)) {
+      return res.status(400).json({ error: 'employeeId, tanggal (YYYY-MM-DD), dan shift (PAGI/MALAM/NORMAL/OFF) wajib valid.' });
     }
 
     const emp = await findEmployeeFlexible(employeeId);
     const canonicalEmpId = emp ? emp._id.toString() : String(employeeId).trim();
 
+    let teamDoc: any = null;
+    let schDoc: any = null;
+    if (emp) {
+      teamDoc = emp.teamId && isValidObjectId(emp.teamId) ? await TeamModel.findById(emp.teamId).lean() : null;
+      const schRef = teamDoc?.jadwalId || emp.tipeJadwalId;
+      if (schRef) {
+        schDoc = await ScheduleModel.findOne({
+          $or: [{ kode: schRef }, ...(isValidObjectId(schRef) ? [{ _id: schRef }] : [])],
+        }).lean();
+      }
+    }
+
+    const defaultTimes = resolveDefaultShiftTimesServer(trimmedShift, schDoc, teamDoc);
     const resolvedJamMulai =
-      shift === 'OFF'
-        ? undefined
-        : jamMulai || (shift === 'PAGI' ? '06:30' : shift === 'MALAM' ? '18:30' : '08:00');
+      trimmedShift === 'OFF' ? undefined : (typeof jamMulai === 'string' && jamMulai.trim()) || defaultTimes.jamMulai;
     const resolvedJamSelesai =
-      shift === 'OFF'
-        ? undefined
-        : jamSelesai || (shift === 'PAGI' ? '18:30' : shift === 'MALAM' ? '06:30' : '17:00');
+      trimmedShift === 'OFF' ? undefined : (typeof jamSelesai === 'string' && jamSelesai.trim()) || defaultTimes.jamSelesai;
 
     const roster = await RosterModel.findOneAndUpdate(
-      { employeeId: canonicalEmpId, tanggal },
+      { employeeId: canonicalEmpId, tanggal: trimmedDate },
       {
         employeeId: canonicalEmpId,
-        tanggal,
-        shift,
+        tanggal: trimmedDate,
+        shift: trimmedShift,
         source: 'OVERRIDE',
         jamMulai: resolvedJamMulai,
         jamSelesai: resolvedJamSelesai,
       },
       { upsert: true, new: true }
     );
+
+    const updatedOvertimes = await recalculateSplsForEmployeeDateServer(canonicalEmpId, trimmedDate);
 
     const masterRole = resolveMasterActorRole(req.authUser);
     await AuditLogModel.create({
@@ -2983,15 +3125,69 @@ apiRouter.post('/roster/override', requireAuth, requireRoles('HC', 'IT'), async 
       objekId: roster._id.toString(),
       nilaiBaru: {
         employeeId: canonicalEmpId,
-        tanggal,
-        shift,
+        tanggal: trimmedDate,
+        shift: trimmedShift,
         jamMulai: resolvedJamMulai,
         jamSelesai: resolvedJamSelesai,
       },
-      alasan: alasan ? String(alasan).trim() : `Override shift tanggal ${tanggal} menjadi ${shift} oleh ${masterRole} ${req.authUser!.nama}`,
+      alasan: alasan ? String(alasan).trim() : `Override shift tanggal ${trimmedDate} menjadi ${trimmedShift} oleh ${masterRole} ${req.authUser!.nama}`,
     });
 
-    res.json({ success: true, roster });
+    res.json({ success: true, roster, updatedOvertimes });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 15b. Roster: Reset / Hapus Override Single Day kembali ke Jadwal Otomatis
+apiRouter.delete('/roster/override', requireAuth, requireRoles('HC', 'IT'), async (req: Request, res: Response) => {
+  try {
+    const rawEmpId = String(req.query.employeeId || req.body?.employeeId || '').trim();
+    const trimmedDate = String(req.query.tanggal || req.body?.tanggal || '').trim();
+    const alasan = String(req.query.alasan || req.body?.alasan || '').trim();
+
+    if (!rawEmpId || !/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
+      return res.status(400).json({ error: 'employeeId dan tanggal (YYYY-MM-DD) wajib diisi.' });
+    }
+
+    const emp = await findEmployeeFlexible(rawEmpId);
+    const canonicalEmpId = emp ? emp._id.toString() : rawEmpId;
+    const candidateEmpIds = Array.from(new Set([canonicalEmpId, rawEmpId]));
+
+    const existing = await RosterModel.findOne({
+      employeeId: { $in: candidateEmpIds },
+      tanggal: trimmedDate,
+    }).lean();
+
+    const delRes = await RosterModel.deleteMany({
+      employeeId: { $in: candidateEmpIds },
+      tanggal: trimmedDate,
+    });
+
+    const updatedOvertimes = await recalculateSplsForEmployeeDateServer(canonicalEmpId, trimmedDate);
+
+    const masterRole = resolveMasterActorRole(req.authUser);
+    await AuditLogModel.create({
+      waktu: new Date(),
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: masterRole,
+      aksi: 'RESET_ROSTER_OVERRIDE',
+      objek: 'ROSTER',
+      objekId: existing?._id?.toString() || `${canonicalEmpId}-${trimmedDate}`,
+      nilaiLama: existing
+        ? {
+            employeeId: canonicalEmpId,
+            tanggal: trimmedDate,
+            shift: existing.shift,
+            jamMulai: existing.jamMulai,
+            jamSelesai: existing.jamSelesai,
+          }
+        : undefined,
+      alasan: alasan || `Reset override shift tanggal ${trimmedDate} kembali ke jadwal otomatis oleh ${masterRole} ${req.authUser!.nama}`,
+    });
+
+    res.json({ success: true, deletedCount: delRes.deletedCount || 0, updatedOvertimes });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -3272,29 +3468,54 @@ apiRouter.delete('/teams/:id', requireAuth, requireRoles('HC', 'IT'), async (req
 // 19. Teams: Assign Employee to Team or Steady Day
 apiRouter.post('/teams/assign-employee', requireAuth, requireRoles('HC', 'IT'), async (req: Request, res: Response) => {
   try {
-
     const { employeeId, teamId, tipeJadwalId, lokasiId } = req.body;
-    if (!employeeId) {
+    if (!employeeId || typeof employeeId !== 'string') {
       return res.status(400).json({ error: 'employeeId wajib diisi.' });
     }
 
-    const emp = await EmployeeModel.findById(employeeId);
+    const emp = await findEmployeeFlexible(employeeId);
     if (!emp) {
       return res.status(404).json({ error: 'Pegawai tidak ditemukan.' });
     }
 
+    const prevState = {
+      teamId: emp.teamId || null,
+      tipeJadwalId: emp.tipeJadwalId,
+      lokasiId: emp.lokasiId,
+    };
+
     if (teamId !== undefined) emp.teamId = teamId || null;
-    if (tipeJadwalId) emp.tipeJadwalId = tipeJadwalId;
+    if (tipeJadwalId) emp.tipeJadwalId = String(tipeJadwalId).trim();
     if (emp.teamId && isValidObjectId(emp.teamId)) {
       const assignedTeam = await TeamModel.findById(emp.teamId).lean();
       if (assignedTeam?.jadwalId) {
         emp.tipeJadwalId = assignedTeam.jadwalId;
       }
     }
-    if (lokasiId) emp.lokasiId = lokasiId;
+    if (lokasiId) emp.lokasiId = String(lokasiId).trim();
     await emp.save();
 
-    res.json({ success: true, employee: emp });
+    const masterRole = resolveMasterActorRole(req.authUser);
+    await AuditLogModel.create({
+      waktu: new Date(),
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: masterRole,
+      aksi: 'ASSIGN_EMPLOYEE_TEAM',
+      objek: 'EMPLOYEE',
+      objekId: emp._id.toString(),
+      nilaiLama: prevState,
+      nilaiBaru: {
+        teamId: emp.teamId || null,
+        tipeJadwalId: emp.tipeJadwalId,
+        lokasiId: emp.lokasiId,
+      },
+      alasan: `Perpindahan tim/jadwal pegawai ${emp.nama} (${emp.npp}) oleh ${masterRole} ${req.authUser!.nama}`,
+    });
+
+    const empObj = emp.toObject();
+    delete (empObj as any).passwordHash;
+    res.json({ success: true, employee: empObj });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }

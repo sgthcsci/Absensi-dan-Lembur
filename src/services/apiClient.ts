@@ -485,6 +485,17 @@ export class ApiClient {
     return data;
   }
 
+  static async deleteRosterOverride(employeeId: string, tanggal: string, alasan?: string): Promise<any> {
+    const params = new URLSearchParams({ employeeId, tanggal });
+    if (alasan) params.set('alasan', alasan);
+    const res = await this.authFetch(`${this.baseUrl}/roster/override?${params.toString()}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Gagal mereset override roster');
+    return data;
+  }
+
   static async getTeams(lokasiId?: string): Promise<any> {
     const query = lokasiId ? `?lokasiId=${encodeURIComponent(lokasiId)}` : '';
     const res = await this.authFetch(`${this.baseUrl}/teams${query}`);

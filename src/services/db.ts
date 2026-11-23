@@ -948,6 +948,18 @@ class DatabaseStore {
     return roster;
   }
 
+  public deleteRoster(employeeId: string, tanggal: string): boolean {
+    let removed = false;
+    for (const [existingId, existingRos] of this.rosters.entries()) {
+      if (existingRos.employeeId === employeeId && existingRos.tanggal === tanggal) {
+        this.rosters.delete(existingId);
+        removed = true;
+      }
+    }
+    if (removed) this.notify();
+    return removed;
+  }
+
   // --- HOLIDAYS ---
   public getHolidays(): Holiday[] {
     return Array.from(this.holidays.values());

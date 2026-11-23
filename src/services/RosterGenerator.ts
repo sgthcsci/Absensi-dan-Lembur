@@ -108,6 +108,60 @@ export class RosterGenerator {
   }
 
   /**
+   * Menghitung durasi rentang shift (jam) dari jamMulai ke jamSelesai (mendukung lintas tengah malam)
+   */
+  public static resolveShiftSpanHours(jamMulai?: string, jamSelesai?: string): number {
+    if (!jamMulai || !jamSelesai) return 0;
+    const [sH, sM] = jamMulai.split(':').map(Number);
+    const [eH, eM] = jamSelesai.split(':').map(Number);
+    if (!Number.isFinite(sH) || !Number.isFinite(sM) || !Number.isFinite(eH) || !Number.isFinite(eM)) {
+      return 0;
+    }
+    let diff = (eH * 60 + eM - (sH * 60 + sM)) / 60;
+    if (diff <= 0) diff += 24;
+    return Math.round(diff * 100) / 100;
+  }
+
+  /**
+   * Menentukan jam mulai & selesai default untuk jenis shift berdasarkan Master Jadwal / Tim
+   */
+  public static resolveDefaultShiftTimes(
+    shift: ShiftType,
+    schedule?: Schedule,
+    team?: Team
+  ): { jamMulai?: string; jamSelesai?: string } {
+    if (shift === 'OFF') return {};
+
+    const phases =
+      schedule?.cyclePhases && schedule.cyclePhases.length > 0
+        ? schedule.cyclePhases
+        : team?.cyclePhases && team.cyclePhases.length > 0
+        ? team.cyclePhases
+        : [];
+    const matchingPhase = phases.find((p) => p.tipeShift === shift);
+    if (matchingPhase?.jamMulai && matchingPhase?.jamSelesai) {
+      return { jamMulai: matchingPhase.jamMulai, jamSelesai: matchingPhase.jamSelesai };
+    }
+
+    if (shift === 'PAGI') {
+      return {
+        jamMulai: team?.jamMulaiPagi || (schedule?.kategori === 'SHIFT' ? schedule.jamMulai : undefined) || '06:30',
+        jamSelesai: team?.jamSelesaiPagi || (schedule?.kategori === 'SHIFT' ? schedule.jamSelesai : undefined) || '18:30',
+      };
+    }
+    if (shift === 'MALAM') {
+      return {
+        jamMulai: team?.jamMulaiMalam || '18:30',
+        jamSelesai: team?.jamSelesaiMalam || '06:30',
+      };
+    }
+    return {
+      jamMulai: (schedule?.kategori === 'STEADY_DAY' ? schedule.jamMulai : undefined) || '08:00',
+      jamSelesai: (schedule?.kategori === 'STEADY_DAY' ? schedule.jamSelesai : undefined) || '17:00',
+    };
+  }
+
+  /**
    * Menghasilkan shift untuk satu hari berdasarkan Master Jadwal (Single Source of Truth) dan Offset Tim
    */
   public static hitungShiftHarian(
@@ -120,13 +174,54 @@ export class RosterGenerator {
     // 1. Cek jika terdapat manual override dari HC
     if (existingOverride && existingOverride.source === 'OVERRIDE') {
       const isLibur = existingOverride.shift === 'OFF';
+      if (isLibur) {
+        return {
+          tanggal,
+          shift: 'OFF',
+          jamMulai: undefined,
+          jamSelesai: undefined,
+          isLibur: true,
+          lemburOtomatisJam: 0,
+        };
+      }
+
+      const defaultTimes = this.resolveDefaultShiftTimes(existingOverride.shift, schedule, team);
+      const jamMulai = existingOverride.jamMulai || defaultTimes.jamMulai;
+      const jamSelesai = existingOverride.jamSelesai || defaultTimes.jamSelesai;
+      const spanHours = this.resolveShiftSpanHours(jamMulai, jamSelesai);
+      const normalHours = schedule && schedule.jamKerjaNormal > 0 ? schedule.jamKerjaNormal : 8;
+      const phases =
+        schedule?.cyclePhases && schedule.cyclePhases.length > 0
+          ? schedule.cyclePhases
+          : team?.cyclePhases && team.cyclePhases.length > 0
+          ? team.cyclePhases
+          : [];
+      const matchingPhase = phases.find((p) => p.tipeShift === existingOverride.shift);
+
+      let lemburOtomatisJam = 0;
+      if (existingOverride.shift === 'NORMAL' && spanHours > 0 && spanHours <= normalHours + 1.5) {
+        lemburOtomatisJam = 0;
+      } else if (matchingPhase && (matchingPhase.lemburOtomatisJam ?? 0) > 0) {
+        const breakHrs = schedule && schedule.jamIstirahat >= 0 ? schedule.jamIstirahat : 2;
+        const requiredSpan = normalHours + breakHrs + (matchingPhase.lemburOtomatisJam ?? 0) - 0.5;
+        lemburOtomatisJam = spanHours === 0 || spanHours >= requiredSpan ? (matchingPhase.lemburOtomatisJam ?? 0) : 0;
+      } else if (existingOverride.shift === 'PAGI' || existingOverride.shift === 'MALAM') {
+        const baseAuto = schedule?.lemburOtomatisJam ?? team?.lemburOtomatisJam ?? 0;
+        const breakHrs = Math.max(2, schedule?.jamIstirahat ?? 2);
+        if (baseAuto > 0 && (spanHours === 0 || spanHours >= normalHours + breakHrs + baseAuto - 0.5)) {
+          lemburOtomatisJam = baseAuto;
+        } else if (spanHours >= 11.5) {
+          lemburOtomatisJam = Math.max(0, Math.round((spanHours - normalHours - breakHrs) * 10) / 10);
+        }
+      }
+
       return {
         tanggal,
         shift: existingOverride.shift,
-        jamMulai: existingOverride.jamMulai,
-        jamSelesai: existingOverride.jamSelesai,
-        isLibur,
-        lemburOtomatisJam: 0,
+        jamMulai,
+        jamSelesai,
+        isLibur: false,
+        lemburOtomatisJam,
       };
     }
 

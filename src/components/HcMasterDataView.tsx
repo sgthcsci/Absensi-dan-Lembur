@@ -1577,19 +1577,28 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
     }
   };
 
+  // Helper menentukan jam default shift berdasarkan Master Jadwal / Tim pegawai terpilih
+  const resolveEmployeeShiftDefaults = (empId: string, shift: ShiftType) => {
+    const targetEmp = employees.find((x) => x.id === empId);
+    const targetTeam = targetEmp?.teamId ? teams.find((t) => t.id === targetEmp.teamId) : undefined;
+    const targetSchRef = targetTeam?.jadwalId || targetEmp?.tipeJadwalId;
+    const targetSchedule = targetSchRef
+      ? schedules.find((s) => s.id === targetSchRef || s.kode === targetSchRef)
+      : undefined;
+    return RosterGenerator.resolveDefaultShiftTimes(shift, targetSchedule, targetTeam);
+  };
+
   // Handler: Override Roster Single Day
   const handleOpenOverrideModal = (emp?: Employee, dateStr?: string, currentShift?: ShiftType, jamMulai?: string, jamSelesai?: string) => {
     const targetEmp = emp || activeEmployeesOnly[0];
-    setOverrideEmpId(targetEmp?.id || '');
+    const targetEmpId = targetEmp?.id || '';
+    setOverrideEmpId(targetEmpId);
     setOverrideDate(dateStr || rosterStartDate);
     const nextShift: ShiftType = currentShift || 'PAGI';
     setOverrideShift(nextShift);
-    setOverrideJamMulai(
-      jamMulai || (nextShift === 'PAGI' ? '06:30' : nextShift === 'MALAM' ? '18:30' : '08:00')
-    );
-    setOverrideJamSelesai(
-      jamSelesai || (nextShift === 'PAGI' ? '18:30' : nextShift === 'MALAM' ? '06:30' : '17:00')
-    );
+    const defaults = resolveEmployeeShiftDefaults(targetEmpId, nextShift);
+    setOverrideJamMulai(jamMulai || defaults.jamMulai || '08:00');
+    setOverrideJamSelesai(jamSelesai || defaults.jamSelesai || '17:00');
     setOverrideAlasan('');
     setOverrideModalOpen(true);
   };
@@ -1614,10 +1623,19 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
         tanggal: overrideDate,
         shift: overrideShift,
         source: 'OVERRIDE',
-        jamMulai: payload.jamMulai,
-        jamSelesai: payload.jamSelesai,
+        jamMulai: res?.roster?.jamMulai ?? payload.jamMulai,
+        jamSelesai: res?.roster?.jamSelesai ?? payload.jamSelesai,
       };
       db.saveRoster(savedRoster);
+
+      if (Array.isArray(res?.updatedOvertimes)) {
+        for (const splDoc of res.updatedOvertimes) {
+          const splId = splDoc?._id || splDoc?.id;
+          if (splId) {
+            db.saveOvertimeRequest({ ...splDoc, id: splId });
+          }
+        }
+      }
 
       const empObj = employees.find((x) => x.id === overrideEmpId);
       db.addAuditLog({
@@ -1640,6 +1658,51 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
       setOverrideModalOpen(false);
     } catch (err: any) {
       setMessage({ type: 'error', text: err?.message || 'Gagal menyimpan override roster ke database' });
+    } finally {
+      setIsSavingOverride(false);
+    }
+  };
+
+  const handleResetOverrideRoster = async () => {
+    if (!overrideEmpId || !overrideDate) return;
+    setIsSavingOverride(true);
+    try {
+      const empObj = employees.find((x) => x.id === overrideEmpId);
+      const res = await ApiClient.deleteRosterOverride(
+        overrideEmpId,
+        overrideDate,
+        overrideAlasan.trim() || `Reset override jadwal ${empObj?.nama || ''} tanggal ${overrideDate} kembali ke rotasi otomatis`
+      );
+      db.deleteRoster(overrideEmpId, overrideDate);
+
+      if (Array.isArray(res?.updatedOvertimes)) {
+        for (const splDoc of res.updatedOvertimes) {
+          const splId = splDoc?._id || splDoc?.id;
+          if (splId) {
+            db.saveOvertimeRequest({ ...splDoc, id: splId });
+          }
+        }
+      }
+
+      db.addAuditLog({
+        id: `audit-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+        waktu: new Date().toISOString(),
+        userId: currentUser.id,
+        userNama: currentUser.nama,
+        userRole: actorRoleForMaster,
+        aksi: 'RESET_ROSTER_OVERRIDE',
+        objek: 'rosters',
+        objekId: `${overrideEmpId}-${overrideDate}`,
+        alasan: overrideAlasan.trim() || `Reset override tanggal ${overrideDate} ke jadwal otomatis`,
+      });
+
+      setMessage({
+        type: 'success',
+        text: `Override roster ${empObj?.nama || ''} tanggal ${overrideDate} telah dihapus dan dikembalikan ke jadwal otomatis.`,
+      });
+      setOverrideModalOpen(false);
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err?.message || 'Gagal mereset override roster.' });
     } finally {
       setIsSavingOverride(false);
     }
@@ -6262,7 +6325,15 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                 <select
                   required
                   value={overrideEmpId}
-                  onChange={(e) => setOverrideEmpId(e.target.value)}
+                  onChange={(e) => {
+                    const nextEmpId = e.target.value;
+                    setOverrideEmpId(nextEmpId);
+                    if (overrideShift !== 'OFF') {
+                      const defaults = resolveEmployeeShiftDefaults(nextEmpId, overrideShift);
+                      if (defaults.jamMulai) setOverrideJamMulai(defaults.jamMulai);
+                      if (defaults.jamSelesai) setOverrideJamSelesai(defaults.jamSelesai);
+                    }
+                  }}
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
                 >
                   {activeEmployeesOnly.map((emp) => (
@@ -6293,15 +6364,10 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                     onChange={(e) => {
                       const sh = e.target.value as ShiftType;
                       setOverrideShift(sh);
-                      if (sh === 'PAGI') {
-                        setOverrideJamMulai('06:30');
-                        setOverrideJamSelesai('18:30');
-                      } else if (sh === 'MALAM') {
-                        setOverrideJamMulai('18:30');
-                        setOverrideJamSelesai('06:30');
-                      } else if (sh === 'NORMAL') {
-                        setOverrideJamMulai('08:00');
-                        setOverrideJamSelesai('17:00');
+                      if (sh !== 'OFF') {
+                        const defaults = resolveEmployeeShiftDefaults(overrideEmpId, sh);
+                        if (defaults.jamMulai) setOverrideJamMulai(defaults.jamMulai);
+                        if (defaults.jamSelesai) setOverrideJamSelesai(defaults.jamSelesai);
                       }
                     }}
                     className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-bold"
@@ -6336,6 +6402,20 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                       className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
                     />
                   </div>
+                </div>
+              )}
+
+              {db.getRoster(overrideEmpId, overrideDate)?.source === 'OVERRIDE' && (
+                <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex items-center justify-between gap-2 text-[11px] text-amber-800 dark:text-amber-200">
+                  <span>Tanggal ini sedang aktif menggunakan override manual.</span>
+                  <button
+                    type="button"
+                    disabled={isSavingOverride}
+                    onClick={() => void handleResetOverrideRoster()}
+                    className="shrink-0 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-amber-700 dark:text-amber-300 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                  >
+                    Reset ke Otomatis
+                  </button>
                 </div>
               )}
 

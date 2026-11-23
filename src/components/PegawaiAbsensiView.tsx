@@ -93,38 +93,21 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  // Calculate current shift & attendance
+  // Calculate current shift & attendance (mendukung transisi shift malam ke OFF/PAGI/NORMAL secara akurat)
   const now = new Date();
-  const todayStr = RosterGenerator.formatDate(now);
   const team = currentUser.teamId ? db.getTeamById(currentUser.teamId) : undefined;
   const effectiveSchedule = db.getScheduleById(team?.jadwalId || currentUser.tipeJadwalId) || schedule;
-  const existingOverride = db.getRoster(currentUser.id, todayStr);
-  const todayRoster = RosterGenerator.hitungShiftHarian(
+  const shiftCtx = AbsensiService.resolveActiveShiftContext(currentUser, now, effectiveSchedule);
+  const {
     todayStr,
-    currentUser.tipeJadwalId,
-    team,
-    existingOverride,
-    effectiveSchedule
-  );
-
-  const shiftType = todayRoster.shift === 'OFF' ? 'NORMAL' : todayRoster.shift;
-  const tanggalShift = GeofenceService.tentukanTanggalShift(now, shiftType);
-  const shiftOverride =
-    tanggalShift === todayStr ? existingOverride : db.getRoster(currentUser.id, tanggalShift);
-  const activeShiftRoster =
-    tanggalShift === todayStr
-      ? todayRoster
-      : RosterGenerator.hitungShiftHarian(
-          tanggalShift,
-          currentUser.tipeJadwalId,
-          team,
-          shiftOverride,
-          effectiveSchedule
-        );
-  const isHolidayToday = db.isHoliday(tanggalShift, currentUser.lokasiId);
-  const isOffOrHolidayShift = activeShiftRoster.isLibur || isHolidayToday;
-  const isTodayOffOrHoliday = todayRoster.isLibur || db.isHoliday(todayStr, currentUser.lokasiId);
-  const attendanceToday = db.getAttendanceByEmployeeAndDate(currentUser.id, tanggalShift);
+    tanggalShift,
+    todayRoster,
+    activeShiftRoster,
+    isHolidayToday,
+    isOffOrHolidayShift,
+    isTodayOffOrHoliday,
+    attendanceActive: attendanceToday,
+  } = shiftCtx;
 
   // Evaluasi jadwal & jenis tarif lembur untuk tanggal yang dipilih pada Form SPL Manual
   const splOverride = db.getRoster(currentUser.id, splTanggal);
@@ -468,14 +451,15 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
 
       if (!activeSubmittedSpl) {
         const existingDraftSpl = shiftSpls.find((s) => s.status === 'DRAFT');
-        const isPureOffOvertime = activeShiftRoster.lemburOtomatisJam <= 0 && isOffOrHolidayShift;
+        // Hari OFF maupun Hari Libur Nasional (termasuk bagi pegawai shift) dihitung penuh dengan tarif Libur 2x-4x PP 36/2021
+        const isHolidayOrOffOvertime = isOffOrHolidayShift;
 
         let totalJam = existingDraftSpl ? existingDraftSpl.totalJam : activeShiftRoster.lemburOtomatisJam;
         let windowTimes: { jamMulai: string; jamSelesai: string };
 
-        if (existingDraftSpl) {
+        if (existingDraftSpl && !isHolidayOrOffOvertime) {
           windowTimes = { jamMulai: existingDraftSpl.jamMulai, jamSelesai: existingDraftSpl.jamSelesai };
-        } else if (isPureOffOvertime && attendanceToday?.clockInAt) {
+        } else if (isHolidayOrOffOvertime && attendanceToday?.clockInAt) {
           const clockInDt = new Date(attendanceToday.clockInAt);
           const clockOutNow = new Date();
           const formatHm = (d: Date) =>
@@ -506,7 +490,7 @@ export const PegawaiAbsensiView: React.FC<PegawaiAbsensiViewProps> = ({
 
         setClockOutOvertimeModal({
           step: 'ASK',
-          mode: isPureOffOvertime ? 'LIBUR_OFF' : 'SHIFT_AUTO',
+          mode: isHolidayOrOffOvertime ? 'LIBUR_OFF' : 'SHIFT_AUTO',
           tanggal: tanggalShift,
           jamMulai: windowTimes.jamMulai,
           jamSelesai: windowTimes.jamSelesai,
