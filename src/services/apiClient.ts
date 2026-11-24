@@ -496,6 +496,31 @@ export class ApiClient {
     return data;
   }
 
+  static async saveHoliday(payload: {
+    id?: string;
+    tanggal: string;
+    keterangan: string;
+    lokasiId?: string | null;
+  }): Promise<any> {
+    const res = await this.authFetch(`${this.baseUrl}/holidays`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Gagal menyimpan hari libur');
+    return data;
+  }
+
+  static async deleteHoliday(holidayId: string): Promise<any> {
+    const res = await this.authFetch(`${this.baseUrl}/holidays/${encodeURIComponent(holidayId)}`, {
+      method: 'DELETE',
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Gagal menghapus hari libur');
+    return data;
+  }
+
   static async getTeams(lokasiId?: string): Promise<any> {
     const query = lokasiId ? `?lokasiId=${encodeURIComponent(lokasiId)}` : '';
     const res = await this.authFetch(`${this.baseUrl}/teams${query}`);

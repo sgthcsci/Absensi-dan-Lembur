@@ -3193,6 +3193,168 @@ apiRouter.delete('/roster/override', requireAuth, requireRoles('HC', 'IT'), asyn
   }
 });
 
+// Helper hitung ulang SPL untuk seluruh pegawai pada tanggal tertentu saat Hari Libur ditambah/diubah/dihapus
+async function recalculateSplsForDateServer(tanggal: string, lokasiId?: string | null) {
+  if (!tanggal || !/^\d{4}-\d{2}-\d{2}$/.test(tanggal)) return [];
+  const splDocs = await OvertimeRequestModel.find({
+    tanggal,
+    status: { $nin: ['DRAFT', 'DITOLAK'] },
+  });
+  const updated: any[] = [];
+  for (const spl of splDocs) {
+    const hasComputedHasil = Boolean(
+      spl.hasil && (spl.hasil.nominal !== undefined || (spl.hasil.jamDisetujui ?? 0) > 0)
+    );
+    if (!hasComputedHasil && spl.status === 'MENUNGGU_KOORDINATOR') {
+      continue;
+    }
+    if (lokasiId) {
+      const empDoc = await findEmployeeFlexible(spl.employeeId);
+      if (empDoc && empDoc.lokasiId !== lokasiId) continue;
+    }
+    spl.hasil = await calculateSplHasilServer(spl);
+    await spl.save();
+    updated.push(spl.toObject());
+  }
+  return updated;
+}
+
+// 15c. Holidays: List Semua Hari Libur / Tanggal Merah
+apiRouter.get('/holidays', requireAuth, async (_req: Request, res: Response) => {
+  try {
+    const holidays = await HolidayModel.find().sort({ tanggal: 1 }).lean();
+    res.json({ success: true, holidays });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 15d. Holidays: Tambah atau Edit Hari Libur / Tanggal Merah (HC & IT)
+apiRouter.post('/holidays', requireAuth, requireRoles('HC', 'IT'), async (req: Request, res: Response) => {
+  try {
+    const { id, _id, tanggal, keterangan, lokasiId } = req.body || {};
+    const trimmedDate = typeof tanggal === 'string' ? tanggal.trim() : '';
+    const trimmedKet = typeof keterangan === 'string' ? keterangan.trim() : '';
+    const normalizedLokasi =
+      typeof lokasiId === 'string' && lokasiId.trim() && lokasiId.trim() !== 'ALL' && lokasiId.trim() !== 'NASIONAL'
+        ? lokasiId.trim()
+        : null;
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmedDate)) {
+      return res.status(400).json({ error: 'Format tanggal wajib YYYY-MM-DD yang valid.' });
+    }
+    if (!trimmedKet || trimmedKet.length < 3 || trimmedKet.length > 160) {
+      return res.status(400).json({ error: 'Keterangan hari libur wajib diisi (3–160 karakter).' });
+    }
+
+    if (normalizedLokasi) {
+      const locDoc = isValidObjectId(normalizedLokasi)
+        ? await LocationModel.findById(normalizedLokasi).lean()
+        : null;
+      if (!locDoc) {
+        return res.status(400).json({ error: 'Lokasi kerja yang dipilih tidak ditemukan.' });
+      }
+    }
+
+    const targetId = String(id || _id || '').trim();
+    let doc = targetId && isValidObjectId(targetId) ? await HolidayModel.findById(targetId) : null;
+    const isNew = !doc;
+    const prevDate = doc?.tanggal;
+    const prevLokasi = doc?.lokasiId;
+
+    // Cegah duplikasi tanggal + cakupan lokasi yang sama
+    const duplicate = await HolidayModel.findOne({
+      tanggal: trimmedDate,
+      lokasiId: normalizedLokasi,
+      ...(doc ? { _id: { $ne: doc._id } } : {}),
+    }).lean();
+    if (duplicate) {
+      return res.status(409).json({
+        error: `Tanggal merah ${trimmedDate} untuk cakupan lokasi tersebut sudah terdaftar (${duplicate.keterangan}).`,
+      });
+    }
+
+    if (doc) {
+      doc.tanggal = trimmedDate;
+      doc.keterangan = trimmedKet;
+      doc.lokasiId = normalizedLokasi;
+      await doc.save();
+    } else {
+      doc = await HolidayModel.create({
+        tanggal: trimmedDate,
+        keterangan: trimmedKet,
+        lokasiId: normalizedLokasi,
+      });
+    }
+
+    const updatedOvertimes = await recalculateSplsForDateServer(trimmedDate, normalizedLokasi);
+    if (prevDate && prevDate !== trimmedDate) {
+      const prevRecalc = await recalculateSplsForDateServer(prevDate, prevLokasi);
+      updatedOvertimes.push(...prevRecalc);
+    }
+
+    const masterRole = resolveMasterActorRole(req.authUser);
+    await AuditLogModel.create({
+      waktu: new Date(),
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: masterRole,
+      aksi: isNew ? 'CREATE_HOLIDAY' : 'UPDATE_HOLIDAY',
+      objek: 'HOLIDAY',
+      objekId: doc._id.toString(),
+      nilaiBaru: {
+        tanggal: doc.tanggal,
+        keterangan: doc.keterangan,
+        lokasiId: doc.lokasiId || 'NASIONAL',
+      },
+      alasan: `${isNew ? 'Penambahan' : 'Pembaruan'} Hari Libur ${doc.tanggal} (${doc.keterangan}) oleh ${masterRole} ${req.authUser!.nama}`,
+    });
+
+    res.json({ success: true, holiday: doc, isNew, updatedOvertimes });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// 15f. Holidays: Hapus Hari Libur / Tanggal Merah (HC & IT)
+apiRouter.delete('/holidays/:id', requireAuth, requireRoles('HC', 'IT'), async (req: Request, res: Response) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!isValidObjectId(id)) {
+      return res.status(400).json({ error: 'ID hari libur tidak valid.' });
+    }
+
+    const existing = await HolidayModel.findById(id).lean();
+    if (!existing) {
+      return res.status(404).json({ error: 'Data hari libur tidak ditemukan.' });
+    }
+
+    await HolidayModel.deleteOne({ _id: id });
+    const updatedOvertimes = await recalculateSplsForDateServer(existing.tanggal, existing.lokasiId);
+
+    const masterRole = resolveMasterActorRole(req.authUser);
+    await AuditLogModel.create({
+      waktu: new Date(),
+      userId: req.authUser!.id,
+      userNama: req.authUser!.nama,
+      userRole: masterRole,
+      aksi: 'DELETE_HOLIDAY',
+      objek: 'HOLIDAY',
+      objekId: id,
+      nilaiLama: {
+        tanggal: existing.tanggal,
+        keterangan: existing.keterangan,
+        lokasiId: existing.lokasiId || 'NASIONAL',
+      },
+      alasan: `Penghapusan Hari Libur ${existing.tanggal} (${existing.keterangan}) oleh ${masterRole} ${req.authUser!.nama}`,
+    });
+
+    res.json({ success: true, deletedId: id, updatedOvertimes });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // 16. Export: Excel Payroll Overtime Report
 apiRouter.get('/export/excel', requireAuth, requireRoles('HC'), async (_req: Request, res: Response) => {
   try {

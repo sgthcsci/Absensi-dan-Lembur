@@ -10,6 +10,7 @@ import {
   Employee,
   EmployeeCategory,
   EmployeeWorkStatus,
+  Holiday,
   Location,
   Roster,
   Schedule,
@@ -91,7 +92,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
 
   // Sub-tabs
   const [subTab, setSubTab] = useState<
-    'pegawai' | 'tidak_bekerja' | 'jadwal_tim' | 'lokasi' | 'roster' | 'koreksi' | 'arsip_bulanan'
+    'pegawai' | 'tidak_bekerja' | 'jadwal_tim' | 'lokasi' | 'roster' | 'hari_libur' | 'koreksi' | 'arsip_bulanan'
   >('pegawai');
 
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -101,6 +102,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
   const employees = db.getEmployees();
   const schedules = db.getSchedules();
   const teams = db.getTeams();
+  const holidays = db.getHolidays();
 
   // Excel Input File Ref
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -173,6 +175,21 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
   const [isDeletingSchedule, setIsDeletingSchedule] = useState<boolean>(false);
   const [deleteTeamTarget, setDeleteTeamTarget] = useState<Team | null>(null);
   const [isDeletingTeam, setIsDeletingTeam] = useState<boolean>(false);
+
+  // =========================================================================
+  // 5b. MENU HARI LIBUR & TANGGAL MERAH (HC & IT)
+  // =========================================================================
+  const [holidayYearFilter, setHolidayYearFilter] = useState<string>('ALL');
+  const [holidayLocFilter, setHolidayLocFilter] = useState<string>('ALL');
+  const [holidaySearch, setHolidaySearch] = useState<string>('');
+  const [holidayModalOpen, setHolidayModalOpen] = useState<boolean>(false);
+  const [editingHoliday, setEditingHoliday] = useState<Holiday | null>(null);
+  const [holidayTanggal, setHolidayTanggal] = useState<string>(RosterGenerator.formatDate(new Date()));
+  const [holidayKeterangan, setHolidayKeterangan] = useState<string>('');
+  const [holidayLokasiId, setHolidayLokasiId] = useState<string>('NASIONAL');
+  const [isSavingHoliday, setIsSavingHoliday] = useState<boolean>(false);
+  const [deleteHolidayTarget, setDeleteHolidayTarget] = useState<Holiday | null>(null);
+  const [isDeletingHoliday, setIsDeletingHoliday] = useState<boolean>(false);
 
   // State Sub-Tab Roster 14 Hari & Override
   const [rosterStartDate, setRosterStartDate] = useState<string>(RosterGenerator.formatDate(new Date()));
@@ -1708,6 +1725,96 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
     }
   };
 
+  // =========================================================================
+  // HANDLERS: HARI LIBUR & TANGGAL MERAH (HC & IT)
+  // =========================================================================
+  const handleOpenAddHoliday = () => {
+    setEditingHoliday(null);
+    setHolidayTanggal(RosterGenerator.formatDate(new Date()));
+    setHolidayKeterangan('');
+    setHolidayLokasiId('NASIONAL');
+    setModalError(null);
+    setHolidayModalOpen(true);
+  };
+
+  const handleOpenEditHoliday = (hol: Holiday) => {
+    setEditingHoliday(hol);
+    setHolidayTanggal(hol.tanggal);
+    setHolidayKeterangan(hol.keterangan);
+    setHolidayLokasiId(hol.lokasiId || 'NASIONAL');
+    setModalError(null);
+    setHolidayModalOpen(true);
+  };
+
+  const handleSaveHoliday = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setModalError(null);
+    if (!holidayTanggal || !holidayKeterangan.trim()) {
+      setModalError('Tanggal dan keterangan hari libur wajib diisi.');
+      return;
+    }
+    setIsSavingHoliday(true);
+    try {
+      const res = await ApiClient.saveHoliday({
+        id: editingHoliday?.id,
+        tanggal: holidayTanggal,
+        keterangan: holidayKeterangan.trim(),
+        lokasiId: holidayLokasiId === 'NASIONAL' ? null : holidayLokasiId,
+      });
+      const srvHol = res?.holiday;
+      const savedHol: Holiday = {
+        id: srvHol?._id || srvHol?.id || editingHoliday?.id || `hol-${Date.now()}`,
+        tanggal: srvHol?.tanggal || holidayTanggal,
+        keterangan: srvHol?.keterangan || holidayKeterangan.trim(),
+        lokasiId: srvHol?.lokasiId || undefined,
+      };
+      db.saveHoliday(savedHol);
+
+      if (Array.isArray(res?.updatedOvertimes)) {
+        for (const splDoc of res.updatedOvertimes) {
+          const splId = splDoc?._id || splDoc?.id;
+          if (splId) db.saveOvertimeRequest({ ...splDoc, id: splId });
+        }
+      }
+
+      setMessage({
+        type: 'success',
+        text: editingHoliday
+          ? `Hari libur ${savedHol.tanggal} (${savedHol.keterangan}) berhasil diperbarui!`
+          : `Tanggal merah ${savedHol.tanggal} (${savedHol.keterangan}) berhasil ditambahkan & aktif di seluruh kalkulasi!`,
+      });
+      setHolidayModalOpen(false);
+    } catch (err: any) {
+      setModalError(err?.message || 'Gagal menyimpan data hari libur.');
+    } finally {
+      setIsSavingHoliday(false);
+    }
+  };
+
+  const handleConfirmDeleteHoliday = async () => {
+    if (!deleteHolidayTarget) return;
+    setIsDeletingHoliday(true);
+    try {
+      const res = await ApiClient.deleteHoliday(deleteHolidayTarget.id);
+      db.deleteHoliday(deleteHolidayTarget.id);
+      if (Array.isArray(res?.updatedOvertimes)) {
+        for (const splDoc of res.updatedOvertimes) {
+          const splId = splDoc?._id || splDoc?.id;
+          if (splId) db.saveOvertimeRequest({ ...splDoc, id: splId });
+        }
+      }
+      setMessage({
+        type: 'success',
+        text: `Tanggal merah ${deleteHolidayTarget.tanggal} (${deleteHolidayTarget.keterangan}) berhasil dihapus.`,
+      });
+      setDeleteHolidayTarget(null);
+    } catch (err: any) {
+      setMessage({ type: 'error', text: err?.message || 'Gagal menghapus data hari libur.' });
+    } finally {
+      setIsDeletingHoliday(false);
+    }
+  };
+
   // Handler: Koreksi Absensi Manual & Input Sakit
   const toTimeHHMM = (isoStr?: string): string => {
     if (!isoStr) return '';
@@ -2027,6 +2134,18 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
         >
           <Calendar className="w-4 h-4" />
           <span>Roster 14 Hari & Override</span>
+        </button>
+
+        <button
+          onClick={() => setSubTab('hari_libur')}
+          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap flex items-center gap-2 ${
+            subTab === 'hari_libur'
+              ? 'bg-white dark:bg-slate-900 text-rose-600 dark:text-rose-400 shadow-sm'
+              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900'
+          }`}
+        >
+          <CalendarDays className="w-4 h-4" />
+          <span>Hari Libur &amp; Tgl Merah ({holidays.length})</span>
         </button>
 
         <button
@@ -3683,6 +3802,200 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
               onPageChange={setKoreksiPage}
               itemLabel="pegawai"
             />
+          </div>
+        );
+      })()}
+
+      {/* ========================================================================= */}
+      {/* SUB-TAB 6b (HC & IT): HARI LIBUR NASIONAL & TANGGAL MERAH                 */}
+      {/* ========================================================================= */}
+      {subTab === 'hari_libur' && (() => {
+        const sortedHolidays = [...holidays].sort((a, b) => a.tanggal.localeCompare(b.tanggal));
+        const availableYears = Array.from(
+          new Set(sortedHolidays.map((h) => h.tanggal.slice(0, 4)).filter(Boolean))
+        ).sort();
+        const filteredHolidays = sortedHolidays.filter((h) => {
+          const matchYear = holidayYearFilter === 'ALL' || h.tanggal.startsWith(holidayYearFilter);
+          const matchLoc =
+            holidayLocFilter === 'ALL' ||
+            (holidayLocFilter === 'NASIONAL' ? !h.lokasiId : h.lokasiId === holidayLocFilter);
+          const q = holidaySearch.trim().toLowerCase();
+          const matchSearch =
+            !q || h.keterangan.toLowerCase().includes(q) || h.tanggal.toLowerCase().includes(q);
+          return matchYear && matchLoc && matchSearch;
+        });
+
+        const formatIndoDate = (ymd: string) => {
+          const dt = new Date(`${ymd}T00:00:00`);
+          if (Number.isNaN(dt.getTime())) return ymd;
+          return dt.toLocaleDateString('id-ID', {
+            weekday: 'long',
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+          });
+        };
+
+        return (
+          <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                  <CalendarDays className="w-4 h-4 text-rose-600" />
+                  <span>Master Hari Libur Nasional &amp; Tanggal Merah ({holidays.length})</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Dikelola oleh HC &amp; IT. Setiap tanggal merah yang terdaftar otomatis mengaktifkan status <strong>LIBUR</strong> di monitoring/rekap serta tarif lembur hari libur <strong>2x / 3x / 4x (PP 36/2021)</strong> bagi pegawai yang bekerja.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleOpenAddHoliday}
+                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold text-xs flex items-center gap-1.5 shadow-sm"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Tambah Tanggal Merah</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Filter Bar Hari Libur */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+              <div>
+                <label className="text-[10px] text-slate-500 font-semibold block mb-1">Filter Tahun</label>
+                <select
+                  value={holidayYearFilter}
+                  onChange={(e) => setHolidayYearFilter(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+                >
+                  <option value="ALL">Semua Tahun ({holidays.length})</option>
+                  {availableYears.map((yr) => (
+                    <option key={yr} value={yr}>
+                      Tahun {yr}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[10px] text-slate-500 font-semibold block mb-1">Cakupan Lokasi</label>
+                <select
+                  value={holidayLocFilter}
+                  onChange={(e) => setHolidayLocFilter(e.target.value)}
+                  className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+                >
+                  <option value="ALL">Semua Cakupan</option>
+                  <option value="NASIONAL">Nasional (Semua Site)</option>
+                  {locations.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      Khusus {l.nama}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="text-[10px] text-slate-500 font-semibold block mb-1">Cari Hari Libur</label>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    placeholder="Nama hari libur atau YYYY-MM-DD..."
+                    value={holidaySearch}
+                    onChange={(e) => setHolidaySearch(e.target.value)}
+                    className="w-full pl-9 pr-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Tabel Hari Libur */}
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-800/40 text-slate-500 font-semibold">
+                    <th className="py-2.5 px-3">Tanggal</th>
+                    <th className="py-2.5 px-3">Hari &amp; Kalender</th>
+                    <th className="py-2.5 px-3">Keterangan Hari Libur</th>
+                    <th className="py-2.5 px-3">Cakupan Berlaku</th>
+                    <th className="py-2.5 px-3 text-right">Aksi</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {filteredHolidays.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="py-10 text-center text-slate-400">
+                        <div className="flex flex-col items-center gap-2">
+                          <CalendarDays className="w-7 h-7 text-slate-300 dark:text-slate-600" />
+                          <p className="font-medium text-slate-500 dark:text-slate-400">
+                            Belum ada tanggal merah terdaftar{holidaySearch || holidayYearFilter !== 'ALL' || holidayLocFilter !== 'ALL' ? ' yang cocok dengan filter' : ''}.
+                          </p>
+                          <p className="text-[11px] text-slate-400">
+                            Klik <strong>Tambah Tanggal Merah</strong> untuk menambahkan hari libur resmi sesuai ketetapan perusahaan/SKB.
+                          </p>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredHolidays.map((hol) => {
+                      const locName = hol.lokasiId
+                        ? locations.find((l) => l.id === hol.lokasiId)?.nama || hol.lokasiId
+                        : null;
+                      return (
+                        <tr
+                          key={hol.id}
+                          className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
+                        >
+                          <td className="py-2.5 px-3 font-mono font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                            {hol.tanggal}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                            {formatIndoDate(hol.tanggal)}
+                          </td>
+                          <td className="py-2.5 px-3 font-semibold text-slate-900 dark:text-white">
+                            {hol.keterangan}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {locName ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 text-[11px] font-semibold">
+                                <MapPin className="w-3 h-3" />
+                                <span>{locName}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold">
+                                Nasional (Semua Site)
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditHoliday(hol)}
+                                className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                              >
+                                <Edit3 className="w-3 h-3 text-purple-600" />
+                                <span>Edit</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteHolidayTarget(hol)}
+                                className="px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800/60 text-[11px] font-semibold inline-flex items-center gap-1"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                                <span>Hapus</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         );
       })()}
@@ -6706,6 +7019,141 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>{isPurgingPhotos ? 'Membersihkan...' : 'Ya, Bersihkan Foto'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 14: TAMBAH / EDIT HARI LIBUR & TANGGAL MERAH (HC & IT)              */}
+      {/* ========================================================================= */}
+      {holidayModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                <CalendarDays className="w-4 h-4 text-rose-600" />
+                <span>{editingHoliday ? 'Edit Tanggal Merah' : 'Tambah Tanggal Merah / Hari Libur'}</span>
+              </h3>
+              <button
+                type="button"
+                disabled={isSavingHoliday}
+                onClick={() => setHolidayModalOpen(false)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500"
+              >
+                ×
+              </button>
+            </div>
+
+            {modalError && (
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-medium">
+                {modalError}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveHoliday} className="space-y-3 text-xs">
+              <div>
+                <label className="font-semibold block mb-1">Tanggal Libur *</label>
+                <input
+                  type="date"
+                  required
+                  value={holidayTanggal}
+                  onChange={(e) => setHolidayTanggal(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="font-semibold block mb-1">Keterangan Hari Libur *</label>
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  maxLength={160}
+                  placeholder="Contoh: Proklamasi Kemerdekaan RI / Cuti Bersama Idulfitri"
+                  value={holidayKeterangan}
+                  onChange={(e) => setHolidayKeterangan(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800"
+                />
+              </div>
+
+              <div>
+                <label className="font-semibold block mb-1">Berlaku Untuk</label>
+                <select
+                  value={holidayLokasiId}
+                  onChange={(e) => setHolidayLokasiId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+                >
+                  <option value="NASIONAL">Nasional — Berlaku di Semua Site / Lokasi</option>
+                  {locations.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      Khusus Site: {l.nama}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-400 mt-1">
+                  Pilih &quot;Nasional&quot; untuk tanggal merah resmi pemerintah, atau pilih site tertentu untuk libur lokal/khusus site.
+                </p>
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={isSavingHoliday}
+                  onClick={() => setHolidayModalOpen(false)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-semibold"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingHoliday}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{isSavingHoliday ? 'Menyimpan...' : 'Simpan Tanggal Merah'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL 15: KONFIRMASI HAPUS TANGGAL MERAH (HC & IT)                        */}
+      {/* ========================================================================= */}
+      {deleteHolidayTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-sm w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">Hapus Tanggal Merah?</h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Tanggal <strong>{deleteHolidayTarget.tanggal}</strong> ({deleteHolidayTarget.keterangan}) akan dihapus dari kalender hari libur dan SPL terkait akan disesuaikan ulang.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+              <button
+                type="button"
+                disabled={isDeletingHoliday}
+                onClick={() => setDeleteHolidayTarget(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 font-semibold"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingHoliday}
+                onClick={() => void handleConfirmDeleteHoliday()}
+                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold disabled:opacity-60"
+              >
+                {isDeletingHoliday ? 'Menghapus...' : 'Ya, Hapus'}
               </button>
             </div>
           </div>

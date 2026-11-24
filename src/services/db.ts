@@ -973,6 +973,18 @@ class DatabaseStore {
     });
   }
 
+  public saveHoliday(holiday: Holiday): Holiday {
+    this.holidays.set(holiday.id, holiday);
+    this.notify();
+    return holiday;
+  }
+
+  public deleteHoliday(id: string): boolean {
+    const removed = this.holidays.delete(id);
+    if (removed) this.notify();
+    return removed;
+  }
+
   // --- OVERTIME RATES ---
   public getOvertimeRates(): OvertimeRate[] {
     return Array.from(this.overtimeRates.values());
