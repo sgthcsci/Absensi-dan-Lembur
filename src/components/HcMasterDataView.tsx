@@ -75,6 +75,8 @@ import {
   Database,
   HardDrive,
   ImageOff,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 
 interface HcMasterDataViewProps {
@@ -146,6 +148,49 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
   const [editSalaryEffectiveDate, setEditSalaryEffectiveDate] = useState<string>(
     RosterGenerator.formatDate(new Date())
   );
+
+  // Privasi Tampilan Gaji (Khusus HC — default tersembunyi demi keamanan layar)
+  const [showAllSalaries, setShowAllSalaries] = useState<boolean>(false);
+  const [salaryOverrides, setSalaryOverrides] = useState<Record<string, boolean>>({});
+  const [showEditSalary, setShowEditSalary] = useState<boolean>(false);
+  const [showHistorySalary, setShowHistorySalary] = useState<boolean>(false);
+
+  const isEmployeeSalaryVisible = (empId: string): boolean => {
+    if (Object.prototype.hasOwnProperty.call(salaryOverrides, empId)) {
+      return Boolean(salaryOverrides[empId]);
+    }
+    return showAllSalaries;
+  };
+
+  const handleToggleAllSalaries = () => {
+    setShowAllSalaries((prev) => !prev);
+    setSalaryOverrides({});
+  };
+
+  const handleHideAllSalaries = () => {
+    setShowAllSalaries(false);
+    setSalaryOverrides({});
+  };
+
+  const handleToggleRowSalary = (empId: string) => {
+    const currentlyVisible = isEmployeeSalaryVisible(empId);
+    setSalaryOverrides((prev) => ({
+      ...prev,
+      [empId]: !currentlyVisible,
+    }));
+  };
+
+  const revealedIndividualCount = !showAllSalaries
+    ? Object.values(salaryOverrides).filter(Boolean).length
+    : 0;
+
+  // Otomatis sembunyikan kembali gaji saat berpindah sub-tab
+  useEffect(() => {
+    if (subTab !== 'pegawai') {
+      setShowAllSalaries(false);
+      setSalaryOverrides({});
+    }
+  }, [subTab]);
 
   // Modal Riwayat Gaji
   const [salaryHistoryEmp, setSalaryHistoryEmp] = useState<Employee | null>(null);
@@ -537,6 +582,7 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
       setEditUpahPokok(currSal?.upahPokok ?? 0);
       setEditTunjanganTetap(currSal?.tunjanganTetap ?? 0);
       setEditSalaryEffectiveDate(RosterGenerator.formatDate(new Date()));
+      setShowEditSalary(isEmployeeSalaryVisible(emp.id));
     }
   };
 
@@ -2192,7 +2238,50 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
               </h3>
             </div>
 
-            <div className="flex items-center gap-2 w-full sm:w-auto">
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              {isHc && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleToggleAllSalaries}
+                    className={`px-3.5 py-2 rounded-xl font-semibold text-xs flex items-center gap-1.5 border shadow-xs whitespace-nowrap transition-all ${
+                      showAllSalaries
+                        ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/50 dark:hover:bg-amber-950/80 dark:text-amber-300 dark:border-amber-800/70'
+                        : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700'
+                    }`}
+                    title={
+                      showAllSalaries
+                        ? 'Sembunyikan seluruh nominal gaji di layar'
+                        : 'Tampilkan seluruh nominal gaji pegawai'
+                    }
+                  >
+                    {showAllSalaries ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" />
+                        <span>Sembunyikan Gaji</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" />
+                        <span>Tampilkan Gaji</span>
+                      </>
+                    )}
+                  </button>
+
+                  {revealedIndividualCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleHideAllSalaries}
+                      className="px-2.5 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300 border border-amber-200 dark:border-amber-800/70 font-semibold text-xs flex items-center gap-1 whitespace-nowrap transition-all"
+                      title="Tutup kembali semua gaji yang sedang diintip"
+                    >
+                      <EyeOff className="w-3.5 h-3.5" />
+                      <span>Tutup ({revealedIndividualCount})</span>
+                    </button>
+                  )}
+                </>
+              )}
+
               <button
                 onClick={() => {
                   setModalError(null);
@@ -2403,15 +2492,55 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
 
                         {/* Upah Pokok (HC Only) */}
                         {isHc && (
-                          <td className="py-3 px-3 text-right font-mono font-semibold text-slate-800 dark:text-slate-200">
-                            Rp {(sal?.upahPokok || 0).toLocaleString('id-ID')}
+                          <td className="py-3 px-3 text-right font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                            {isEmployeeSalaryVisible(emp.id) ? (
+                              <span>Rp {(sal?.upahPokok || 0).toLocaleString('id-ID')}</span>
+                            ) : (
+                              <span
+                                className="text-slate-400 dark:text-slate-500 tracking-widest select-none"
+                                title="Nominal gaji disembunyikan"
+                              >
+                                Rp ••••••••
+                              </span>
+                            )}
                           </td>
                         )}
 
-                        {/* Tunjangan Tetap (HC Only) */}
+                        {/* Tunjangan Tetap (HC Only) + Tombol Mata Intip Per Pegawai */}
                         {isHc && (
-                          <td className="py-3 px-3 text-right font-mono font-semibold text-slate-800 dark:text-slate-200">
-                            Rp {(sal?.tunjanganTetap || 0).toLocaleString('id-ID')}
+                          <td className="py-3 px-3 text-right font-mono font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-2">
+                              {isEmployeeSalaryVisible(emp.id) ? (
+                                <span>Rp {(sal?.tunjanganTetap || 0).toLocaleString('id-ID')}</span>
+                              ) : (
+                                <span
+                                  className="text-slate-400 dark:text-slate-500 tracking-widest select-none"
+                                  title="Nominal gaji disembunyikan"
+                                >
+                                  Rp ••••••••
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleToggleRowSalary(emp.id)}
+                                className={`p-1 rounded-lg transition-colors ${
+                                  isEmployeeSalaryVisible(emp.id)
+                                    ? 'text-amber-600 hover:bg-amber-50 dark:text-amber-400 dark:hover:bg-amber-950/50'
+                                    : 'text-slate-400 hover:text-purple-600 hover:bg-purple-50 dark:hover:text-purple-300 dark:hover:bg-purple-950/50'
+                                }`}
+                                title={
+                                  isEmployeeSalaryVisible(emp.id)
+                                    ? `Sembunyikan gaji ${emp.nama}`
+                                    : `Intip gaji ${emp.nama}`
+                                }
+                              >
+                                {isEmployeeSalaryVisible(emp.id) ? (
+                                  <EyeOff className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Eye className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            </div>
                           </td>
                         )}
 
@@ -2448,7 +2577,10 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
 
                           {isHc && (
                             <button
-                              onClick={() => setSalaryHistoryEmp(emp)}
+                              onClick={() => {
+                                setShowHistorySalary(isEmployeeSalaryVisible(emp.id));
+                                setSalaryHistoryEmp(emp);
+                              }}
                               className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 text-[11px] font-medium"
                               title="Lihat Riwayat Perubahan Gaji"
                             >
@@ -4771,48 +4903,86 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
               {/* Data Gaji Melekat (Khusus HC) */}
               {isHc && (
                 <div className="p-3.5 bg-purple-50/50 dark:bg-purple-950/30 rounded-2xl border border-purple-200 dark:border-purple-800/60 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-purple-900 dark:text-purple-300 flex items-center gap-1.5">
                       <DollarSign className="w-4 h-4 text-purple-600" />
                       <span>Komponen Gaji Tetap</span>
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowEditSalary((prev) => !prev)}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border transition-colors ${
+                        showEditSalary
+                          ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800/70'
+                          : 'bg-white hover:bg-purple-100/60 text-purple-700 border-purple-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-purple-300 dark:border-purple-800/60'
+                      }`}
+                    >
+                      {showEditSalary ? (
+                        <>
+                          <EyeOff className="w-3.5 h-3.5" />
+                          <span>Sembunyikan Gaji</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Tampilkan / Edit Gaji</span>
+                        </>
+                      )}
+                    </button>
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div>
-                      <label className="text-[11px] text-slate-600 dark:text-slate-400 block mb-1">Upah Pokok (Rp)</label>
-                      <input
-                        type="number"
-                        step="1"
-                        required
-                        value={editUpahPokok}
-                        onChange={(e) => setEditUpahPokok(Number(e.target.value))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold"
-                      />
-                    </div>
+                  {showEditSalary ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <div>
+                        <label className="text-[11px] text-slate-600 dark:text-slate-400 block mb-1">Upah Pokok (Rp)</label>
+                        <input
+                          type="number"
+                          step="1"
+                          required
+                          value={editUpahPokok}
+                          onChange={(e) => setEditUpahPokok(Number(e.target.value))}
+                          className="w-full px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold"
+                        />
+                      </div>
 
-                    <div>
-                      <label className="text-[11px] text-slate-600 dark:text-slate-400 block mb-1">Tunjangan Tetap (Rp)</label>
-                      <input
-                        type="number"
-                        step="1"
-                        required
-                        value={editTunjanganTetap}
-                        onChange={(e) => setEditTunjanganTetap(Number(e.target.value))}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold"
-                      />
-                    </div>
+                      <div>
+                        <label className="text-[11px] text-slate-600 dark:text-slate-400 block mb-1">Tunjangan Tetap (Rp)</label>
+                        <input
+                          type="number"
+                          step="1"
+                          required
+                          value={editTunjanganTetap}
+                          onChange={(e) => setEditTunjanganTetap(Number(e.target.value))}
+                          className="w-full px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-mono font-bold"
+                        />
+                      </div>
 
-                    <div>
-                      <label className="text-[11px] text-slate-600 dark:text-slate-400 block mb-1">Berlaku Mulai</label>
-                      <input
-                        type="date"
-                        value={editSalaryEffectiveDate}
-                        onChange={(e) => setEditSalaryEffectiveDate(e.target.value)}
-                        className="w-full px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
-                      />
+                      <div>
+                        <label className="text-[11px] text-slate-600 dark:text-slate-400 block mb-1">Berlaku Mulai</label>
+                        <input
+                          type="date"
+                          value={editSalaryEffectiveDate}
+                          onChange={(e) => setEditSalaryEffectiveDate(e.target.value)}
+                          className="w-full px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 font-medium"
+                        />
+                      </div>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="px-3 py-2 rounded-xl border border-purple-200/70 dark:border-purple-800/50 bg-white/70 dark:bg-slate-900/50 flex items-center justify-between">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">Upah Pokok</span>
+                        <span className="font-mono font-bold text-slate-400 dark:text-slate-500 tracking-widest select-none">
+                          Rp ••••••••
+                        </span>
+                      </div>
+                      <div className="px-3 py-2 rounded-xl border border-purple-200/70 dark:border-purple-800/50 bg-white/70 dark:bg-slate-900/50 flex items-center justify-between">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">Tunjangan Tetap</span>
+                        <span className="font-mono font-bold text-slate-400 dark:text-slate-500 tracking-widest select-none">
+                          Rp ••••••••
+                        </span>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -4879,19 +5049,42 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
       {isHc && salaryHistoryEmp && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-xl w-full border border-slate-200 dark:border-slate-800 shadow-2xl p-6 space-y-4">
-            <div className="flex items-center justify-between pb-2 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
                   Riwayat Komponen Gaji: {salaryHistoryEmp.nama}
                 </h3>
                 <span className="font-mono text-xs text-purple-600">{salaryHistoryEmp.npp}</span>
               </div>
-              <button
-                onClick={() => setSalaryHistoryEmp(null)}
-                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500"
-              >
-                ×
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowHistorySalary((prev) => !prev)}
+                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 border transition-colors ${
+                    showHistorySalary
+                      ? 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800/70'
+                      : 'bg-slate-100 hover:bg-slate-200 text-slate-700 border-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 dark:text-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {showHistorySalary ? (
+                    <>
+                      <EyeOff className="w-3.5 h-3.5" />
+                      <span>Sembunyikan</span>
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>Tampilkan</span>
+                    </>
+                  )}
+                </button>
+                <button
+                  onClick={() => setSalaryHistoryEmp(null)}
+                  className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-500"
+                >
+                  ×
+                </button>
+              </div>
             </div>
 
             <div className="overflow-x-auto text-xs">
@@ -4917,13 +5110,31 @@ export const HcMasterDataView: React.FC<HcMasterDataViewProps> = ({
                         )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-semibold">
-                        Rp {sal.upahPokok.toLocaleString('id-ID')}
+                        {showHistorySalary ? (
+                          `Rp ${sal.upahPokok.toLocaleString('id-ID')}`
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500 tracking-widest select-none">
+                            Rp ••••••••
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-semibold">
-                        Rp {sal.tunjanganTetap.toLocaleString('id-ID')}
+                        {showHistorySalary ? (
+                          `Rp ${sal.tunjanganTetap.toLocaleString('id-ID')}`
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500 tracking-widest select-none">
+                            Rp ••••••••
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-right font-mono font-bold text-emerald-600">
-                        Rp {(sal.upahPokok + sal.tunjanganTetap).toLocaleString('id-ID')}
+                        {showHistorySalary ? (
+                          `Rp ${(sal.upahPokok + sal.tunjanganTetap).toLocaleString('id-ID')}`
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500 tracking-widest select-none">
+                            Rp ••••••••
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-center font-mono text-[10px] text-slate-400">
                         {sal.diubahOleh}
