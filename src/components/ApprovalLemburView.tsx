@@ -216,13 +216,72 @@ export const ApprovalLemburView: React.FC<ApprovalLemburViewProps> = ({ currentU
 
   const getEmployee = (empId: string) => allEmployees.find((e) => e.id === empId);
 
+  const roundHours = (val: number): number => Math.round(val * 10) / 10;
+
+  const formatMonthShort = (ym: string): string => {
+    const [y, m] = ym.split('-');
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
+    const idx = Number(m) - 1;
+    return idx >= 0 && idx < 12 ? `${months[idx]} ${y}` : ym;
+  };
+
+  // Hitung akumulasi jam lembur pegawai pada bulan SPL tsb SEBELUM SPL ini & proyeksi setelahnya
+  const getMonthlyOvertimeSummary = (spl: OvertimeRequest) => {
+    const targetMonth = (spl.tanggal || '').substring(0, 7); // YYYY-MM
+    let jamDisetujuiSebelumnya = 0;
+    let jamPendingLain = 0;
+
+    for (const other of allSpls) {
+      if (other.id === spl.id) continue;
+      if (other.employeeId !== spl.employeeId) continue;
+      if (other.status === 'DITOLAK' || other.status === 'DRAFT') continue;
+      if (!other.tanggal || !other.tanggal.startsWith(targetMonth)) continue;
+
+      const jamOther = other.hasil ? (other.hasil.jamDibayar ?? other.totalJam) : other.totalJam;
+      if (other.status === 'DISETUJUI') {
+        jamDisetujuiSebelumnya += jamOther;
+      } else {
+        jamPendingLain += jamOther;
+      }
+    }
+
+    const jamSebelumSplIni = roundHours(jamDisetujuiSebelumnya + jamPendingLain);
+    const jamSplIni = roundHours(
+      spl.hasil ? (spl.hasil.jamDibayar ?? spl.totalJam) : spl.totalJam
+    );
+    const proyeksiTotal =
+      spl.status === 'DITOLAK'
+        ? jamSebelumSplIni
+        : roundHours(jamSebelumSplIni + jamSplIni);
+
+    return {
+      monthLabel: formatMonthShort(targetMonth),
+      jamDisetujuiSebelumnya: roundHours(jamDisetujuiSebelumnya),
+      jamPendingLain: roundHours(jamPendingLain),
+      jamSebelumSplIni,
+      jamSplIni,
+      proyeksiTotal,
+    };
+  };
+
+  // Ringkasan jumlah SPL & jumlah pegawai unik yang mengajukan
+  const pendingForMeSpls = scopedSpls.filter((spl) => isWaitingForMe(spl));
+  const pendingForMeEmployeesCount = new Set(pendingForMeSpls.map((s) => s.employeeId)).size;
+  const activeScopedSpls = scopedSpls.filter((spl) =>
+    ['MENUNGGU_KOORDINATOR', 'MENUNGGU_KABID', 'MENUNGGU_KABID_DUKBIS', 'MENUNGGU_KACAB'].includes(
+      spl.status
+    )
+  );
+  const activeScopedEmployeesCount = new Set(activeScopedSpls.map((s) => s.employeeId)).size;
+  const filteredUniqueEmployeesCount = new Set(filteredSpls.map((s) => s.employeeId)).size;
+
   // Watchboard: Find subordinate team members approaching 72h / 80h limit
   const todayStr = new Date().toISOString().substring(0, 10);
   const teamMembersNearLimit = scopedEmployees
     .filter((e) => e.berhakLembur)
     .map((e) => {
       const { jamBulanIni } = LemburService.hitungAkumulasiJam(e.id, todayStr);
-      return { employee: e, jamBulanIni };
+      return { employee: e, jamBulanIni: roundHours(jamBulanIni) };
     })
     .filter((item) => item.jamBulanIni >= 70)
     .sort((a, b) => b.jamBulanIni - a.jamBulanIni);
@@ -249,12 +308,35 @@ export const ApprovalLemburView: React.FC<ApprovalLemburViewProps> = ({ currentU
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-8 bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col justify-between">
           <div>
-            <h2 className="text-xl font-bold text-slate-900 dark:text-white">
-              Approval Lembur (SPL)
-            </h2>
-            <p className="text-xs text-slate-500 mt-1">
-              L1 Koordinator → L2 Kabid / Ka. UP → L3 Kabid Dukbis → L4 Kacab (total biaya lembur tampil mulai Kabid / Ka. UP s.d. Kacab)
-            </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-xl font-bold text-slate-900 dark:text-white">
+                  Approval Lembur (SPL)
+                </h2>
+                <p className="text-xs text-slate-500 mt-1">
+                  L1 Koordinator → L2 Kabid / Ka. UP → L3 Kabid Dukbis → L4 Kacab (total biaya lembur tampil mulai Kabid / Ka. UP s.d. Kacab)
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60">
+                  <span className="text-[10px] text-amber-700 dark:text-amber-400 block leading-tight">
+                    Perlu Approval Saya
+                  </span>
+                  <span className="font-bold text-amber-900 dark:text-amber-200">
+                    {pendingForMeSpls.length} SPL · {pendingForMeEmployeesCount} Pegawai
+                  </span>
+                </div>
+                <div className="px-3 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700">
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400 block leading-tight">
+                    Semua Pengajuan Berjalan
+                  </span>
+                  <span className="font-bold text-slate-800 dark:text-slate-200">
+                    {activeScopedSpls.length} SPL · {activeScopedEmployeesCount} Pegawai
+                  </span>
+                </div>
+              </div>
+            </div>
           </div>
 
           {/* Tab Filter & Type Controls */}
@@ -419,6 +501,14 @@ export const ApprovalLemburView: React.FC<ApprovalLemburViewProps> = ({ currentU
 
       {/* Requests List */}
       <div className="space-y-3">
+        {filteredSpls.length > 0 && (
+          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400 px-1">
+            <span>
+              Menampilkan <strong className="text-slate-800 dark:text-slate-200">{filteredSpls.length}</strong> pengajuan dari{' '}
+              <strong className="text-slate-800 dark:text-slate-200">{filteredUniqueEmployeesCount}</strong> pegawai
+            </span>
+          </div>
+        )}
         {filteredSpls.length === 0 ? (
           <div className="bg-white dark:bg-slate-900 rounded-2xl p-12 text-center border border-slate-200 dark:border-slate-800 text-slate-400 text-xs">
             Tidak ada permohonan lembur dalam kategori ini.
@@ -429,6 +519,9 @@ export const ApprovalLemburView: React.FC<ApprovalLemburViewProps> = ({ currentU
             const isSelected = selectedSplIds.has(spl.id);
             const waitingForMe = isWaitingForMe(spl);
             const canSeeTotalCost = isHc || isUpperApprover;
+            const monthly = getMonthlyOvertimeSummary(spl);
+            const isOver80 = monthly.proyeksiTotal >= 80;
+            const isNear72 = monthly.proyeksiTotal >= 72 && monthly.proyeksiTotal < 80;
 
             return (
               <div
@@ -490,6 +583,62 @@ export const ApprovalLemburView: React.FC<ApprovalLemburViewProps> = ({ currentU
                             {(spl.hasil.jenisHari === 'LIBUR_5_HARI' || spl.hasil.jenisHari === 'LIBUR_6_HARI') && (
                               <span className="px-2 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-950/70 dark:text-indigo-300 text-[10px] font-semibold">
                                 Tarif Libur / OFF (2x–4x)
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </div>
+
+                      {/* Ringkasan Akumulasi Jam Lembur Bulanan Pegawai (Sebelum & Proyeksi Sesudah SPL ini) */}
+                      <div
+                        className={`mt-2.5 inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 px-3 py-1.5 rounded-xl border text-[11px] ${
+                          isOver80
+                            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800/70 text-rose-800 dark:text-rose-200'
+                            : isNear72
+                            ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-800/70 text-amber-800 dark:text-amber-200'
+                            : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700/80 text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1 font-semibold">
+                          <Clock className="w-3.5 h-3.5 shrink-0 opacity-80" />
+                          <span>Akumulasi {monthly.monthLabel}:</span>
+                        </span>
+                        <span>
+                          Sebelum SPL ini:{' '}
+                          <strong className="font-mono text-slate-900 dark:text-white">
+                            {monthly.jamSebelumSplIni} Jam
+                          </strong>
+                          {monthly.jamPendingLain > 0 && (
+                            <span className="text-[10px] opacity-80 ml-1">
+                              ({monthly.jamDisetujuiSebelumnya} disetujui + {monthly.jamPendingLain} pending lain)
+                            </span>
+                          )}
+                        </span>
+                        {spl.status !== 'DITOLAK' && (
+                          <>
+                            <span className="opacity-50">→</span>
+                            <span>
+                              {spl.status === 'DISETUJUI' ? 'Total termasuk SPL ini:' : 'Jika disetujui:'}{' '}
+                              <strong
+                                className={`font-mono ${
+                                  isOver80
+                                    ? 'text-rose-700 dark:text-rose-300'
+                                    : isNear72
+                                    ? 'text-amber-700 dark:text-amber-300'
+                                    : 'text-sky-700 dark:text-sky-300'
+                                }`}
+                              >
+                                {monthly.proyeksiTotal} / 80 Jam
+                              </strong>
+                            </span>
+                            {isOver80 && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
+                                ≥ 80 Jam
+                              </span>
+                            )}
+                            {isNear72 && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 text-[10px] font-bold">
+                                Mendekati Batas
                               </span>
                             )}
                           </>
