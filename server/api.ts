@@ -1855,9 +1855,15 @@ async function calculateSplHasilServer(spl: any) {
   const canonicalEmpId = empDoc ? empDoc._id.toString() : String(spl.employeeId);
   const candidateEmpIds = Array.from(new Set([canonicalEmpId, String(spl.employeeId)]));
 
-  const salaryDoc = await SalaryModel.findOne({ employeeId: { $in: candidateEmpIds } })
-    .sort({ berlakuMulai: -1, createdAt: -1 })
-    .lean();
+  // Audit #9: pakai gaji yang berlaku pada tanggal SPL, bukan gaji terbaru (bisa gaji masa depan).
+  // Kalau semua gaji berlaku setelah tanggal SPL (mis. record awal dibuat hari ini), pakai gaji paling awal.
+  const salaryDoc =
+    (await SalaryModel.findOne({ employeeId: { $in: candidateEmpIds }, berlakuMulai: { $lte: String(spl.tanggal) } })
+      .sort({ berlakuMulai: -1, createdAt: -1 })
+      .lean()) ||
+    (await SalaryModel.findOne({ employeeId: { $in: candidateEmpIds } })
+      .sort({ berlakuMulai: 1, createdAt: 1 })
+      .lean());
   const upahTetap = salaryDoc ? (Number(salaryDoc.upahPokok || 0) + Number(salaryDoc.tunjanganTetap || 0)) : 0;
   const upahPerJam = Math.round((upahTetap / 173) * 100) / 100;
 
