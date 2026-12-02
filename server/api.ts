@@ -2347,6 +2347,10 @@ apiRouter.post('/employees', requireAuth, requireRoles('HC', 'IT'), async (req: 
         emp = await EmployeeModel.findOne({ npp: String(npp).trim() });
       }
     }
+    // Audit #2: hanya HC yang boleh mengubah akun HC (IT tidak boleh melihat gaji)
+    if (emp && !isNew && !isHcActor && emp.roles?.includes('HC')) {
+      return res.status(403).json({ error: 'Akun HC hanya dapat diubah oleh HC.' });
+    }
 
     // Creating NEW employee
     if (!emp || isNew) {
@@ -2551,6 +2555,9 @@ apiRouter.delete('/employees/:id', requireAuth, requireRoles('HC', 'IT'), async 
     if (!emp) {
       return res.status(404).json({ error: 'Pegawai tidak ditemukan di database.' });
     }
+    if (!req.authUser!.roles.includes('HC') && emp.roles?.includes('HC')) {
+      return res.status(403).json({ error: 'Akun HC hanya dapat dihapus oleh HC.' });
+    }
 
     if (emp._id.toString() === req.authUser!.id) {
       return res.status(400).json({ error: 'Akun HC yang sedang aktif digunakan tidak dapat dihapus.' });
@@ -2602,6 +2609,9 @@ apiRouter.post('/employees/reset-password', requireAuth, requireRoles('HC', 'IT'
     }
     if (!emp) {
       return res.status(404).json({ error: 'Pegawai tidak ditemukan di database.' });
+    }
+    if (!req.authUser!.roles.includes('HC') && emp.roles?.includes('HC')) {
+      return res.status(403).json({ error: 'Kata sandi akun HC hanya dapat di-reset oleh HC.' });
     }
 
     emp.passwordHash = await bcrypt.hash('password123', 10);
@@ -2737,6 +2747,10 @@ apiRouter.post('/employees/bulk-import', requireAuth, requireRoles('HC', 'IT'), 
         }
 
         let emp = await EmployeeModel.findOne({ npp: trimmedNpp });
+        if (emp && !isHcActor && emp.roles?.includes('HC')) {
+          errors.push(`NPP ${trimmedNpp} dilewati: akun HC hanya dapat diubah oleh HC.`);
+          continue;
+        }
 
         if (!resolvedLokasiId && !emp) {
           resolvedLokasiId = allLocations[0]?._id?.toString() || '';
