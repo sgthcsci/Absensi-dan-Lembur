@@ -871,8 +871,10 @@ apiRouter.post('/attendance/calibrate-location', requireAuth, requireRoles('HC',
     if (isValidId) {
       loc = await LocationModel.findById(locationId);
     }
-    if (!loc) {
-      loc = await LocationModel.findOne({ nama: new RegExp(locationId, 'i') }) || await LocationModel.findOne();
+    if (!loc && typeof locationId === 'string') {
+      // Audit #10: cocokkan nama persis (tanpa regex, tanpa jatuh ke lokasi pertama)
+      const escaped = locationId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      loc = await LocationModel.findOne({ nama: new RegExp(`^${escaped}$`, 'i') });
     }
     if (!loc) {
       return res.status(404).json({ error: 'Lokasi tidak ditemukan.' });
@@ -1855,9 +1857,15 @@ async function calculateSplHasilServer(spl: any) {
   const canonicalEmpId = empDoc ? empDoc._id.toString() : String(spl.employeeId);
   const candidateEmpIds = Array.from(new Set([canonicalEmpId, String(spl.employeeId)]));
 
-  const salaryDoc = await SalaryModel.findOne({ employeeId: { $in: candidateEmpIds } })
-    .sort({ berlakuMulai: -1, createdAt: -1 })
-    .lean();
+  // Audit #9: pakai gaji yang berlaku pada tanggal SPL, bukan gaji terbaru (bisa gaji masa depan).
+  // Kalau semua gaji berlaku setelah tanggal SPL (mis. record awal dibuat hari ini), pakai gaji paling awal.
+  const salaryDoc =
+    (await SalaryModel.findOne({ employeeId: { $in: candidateEmpIds }, berlakuMulai: { $lte: String(spl.tanggal) } })
+      .sort({ berlakuMulai: -1, createdAt: -1 })
+      .lean()) ||
+    (await SalaryModel.findOne({ employeeId: { $in: candidateEmpIds } })
+      .sort({ berlakuMulai: 1, createdAt: 1 })
+      .lean());
   const upahTetap = salaryDoc ? (Number(salaryDoc.upahPokok || 0) + Number(salaryDoc.tunjanganTetap || 0)) : 0;
   const upahPerJam = Math.round((upahTetap / 173) * 100) / 100;
 
@@ -2347,6 +2355,10 @@ apiRouter.post('/employees', requireAuth, requireRoles('HC', 'IT'), async (req: 
         emp = await EmployeeModel.findOne({ npp: String(npp).trim() });
       }
     }
+    // Audit #2: hanya HC yang boleh mengubah akun HC (IT tidak boleh melihat gaji)
+    if (emp && !isNew && !isHcActor && emp.roles?.includes('HC')) {
+      return res.status(403).json({ error: 'Akun HC hanya dapat diubah oleh HC.' });
+    }
 
     // Creating NEW employee
     if (!emp || isNew) {
@@ -2551,6 +2563,9 @@ apiRouter.delete('/employees/:id', requireAuth, requireRoles('HC', 'IT'), async 
     if (!emp) {
       return res.status(404).json({ error: 'Pegawai tidak ditemukan di database.' });
     }
+    if (!req.authUser!.roles.includes('HC') && emp.roles?.includes('HC')) {
+      return res.status(403).json({ error: 'Akun HC hanya dapat dihapus oleh HC.' });
+    }
 
     if (emp._id.toString() === req.authUser!.id) {
       return res.status(400).json({ error: 'Akun HC yang sedang aktif digunakan tidak dapat dihapus.' });
@@ -2602,6 +2617,9 @@ apiRouter.post('/employees/reset-password', requireAuth, requireRoles('HC', 'IT'
     }
     if (!emp) {
       return res.status(404).json({ error: 'Pegawai tidak ditemukan di database.' });
+    }
+    if (!req.authUser!.roles.includes('HC') && emp.roles?.includes('HC')) {
+      return res.status(403).json({ error: 'Kata sandi akun HC hanya dapat di-reset oleh HC.' });
     }
 
     emp.passwordHash = await bcrypt.hash('password123', 10);
@@ -2737,6 +2755,10 @@ apiRouter.post('/employees/bulk-import', requireAuth, requireRoles('HC', 'IT'), 
         }
 
         let emp = await EmployeeModel.findOne({ npp: trimmedNpp });
+        if (emp && !isHcActor && emp.roles?.includes('HC')) {
+          errors.push(`NPP ${trimmedNpp} dilewati: akun HC hanya dapat diubah oleh HC.`);
+          continue;
+        }
 
         if (!resolvedLokasiId && !emp) {
           resolvedLokasiId = allLocations[0]?._id?.toString() || '';
