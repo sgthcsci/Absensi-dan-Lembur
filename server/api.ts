@@ -871,8 +871,10 @@ apiRouter.post('/attendance/calibrate-location', requireAuth, requireRoles('HC',
     if (isValidId) {
       loc = await LocationModel.findById(locationId);
     }
-    if (!loc) {
-      loc = await LocationModel.findOne({ nama: new RegExp(locationId, 'i') }) || await LocationModel.findOne();
+    if (!loc && typeof locationId === 'string') {
+      // Audit #10: cocokkan nama persis (tanpa regex, tanpa jatuh ke lokasi pertama)
+      const escaped = locationId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      loc = await LocationModel.findOne({ nama: new RegExp(`^${escaped}$`, 'i') });
     }
     if (!loc) {
       return res.status(404).json({ error: 'Lokasi tidak ditemukan.' });
